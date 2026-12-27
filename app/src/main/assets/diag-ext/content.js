@@ -6,6 +6,8 @@
 //          native 只下发 autoapprove-control 策略，不依赖页面注入/CSP
 //       4) 额度探针在隔离世界执行（quota.js 同目录先加载），native 下发
 //          quota-control 触发，[quota] 四段打点 req/resp/parse/emit
+//       5) 任务探针在隔离世界执行（taskprobe.js 同目录先加载），native
+//          下发 taskprobe-control，[taskboard] 五段打点
 // 全链路打点：[chain] 扩展注入/content-hello/hook/CSP/eval 路径，
 // [autoapprove] 引擎 start/scan/click（autoapprove.js 内），均带 acct（native 补）
 // 脱敏：URL 去 query，文本截断，敏感键打码（native 侧再兜底）。
@@ -43,7 +45,8 @@
     methods.forEach(function (m) {
       obj[m] = function () {
         var args = Array.prototype.slice.call(arguments);
-        if (m !== "onChunk" && m !== "onMediaChunk") diag("bridge", name + "." + m + " (isolated)");
+        if (name === "MuseTask") diag("taskboard", "[taskboard] stage=bridge MuseTask." + m + " len=" + String(args[0] || "").length);
+        else if (m !== "onChunk" && m !== "onMediaChunk") diag("bridge", name + "." + m + " (isolated)");
         send({ type: "bridge", name: name, method: m, args: args, url: safeUrl(location.href) });
       };
     });
@@ -471,6 +474,21 @@
           diag("quota", "[quota] stage=req control-FAILED " + e.message);
         }
         send({ type: "quota-ack", mode: msg.mode, url: safeUrl(location.href) });
+      } else if (msg.type === "taskprobe-control") {
+        var tp = window.__museTaskProbe;
+        diag("taskboard", "[taskboard] stage=control-received action=" + msg.action +
+          " module=" + (tp ? tp.version : "MISSING") + " top=" + (window === window.top));
+        try {
+          if (!tp) throw new Error("taskprobe.js not loaded");
+          if (msg.action === "start") tp.start();
+          else if (msg.action === "stop") tp.stop();
+          diag("taskboard", "[taskboard] stage=control-applied action=" + msg.action +
+            " stats=" + JSON.stringify(tp.stats()));
+        } catch (e) {
+          diag("taskboard", "[taskboard] stage=control-FAILED action=" + msg.action + " " + e.message);
+        }
+        send({ type: "taskprobe-ack", action: msg.action,
+          running: !!(tp && tp.isRunning()), url: safeUrl(location.href) });
       } else if (msg.type === "eval" || msg.type === "autoapprove" || msg.type === "probe") {
         if (evalMode === "isolated" || !hookInstalled) {
           if (evalMode !== "isolated") {
@@ -517,10 +535,12 @@
   send({ type: "content-hello", top: window === window.top, url: safeUrl(location.href),
     hookInstalled: hookInstalled, autoapproveModule: !!(window.__museAutoApprove),
     quotaModule: !!(window.__museQuotaProbe),
+    taskprobeModule: !!(window.__museTaskProbe),
     readyState: document.readyState });
   diag("chain", "content-loaded url=" + safeUrl(location.href) + " top=" + (window === window.top) +
     " readyState=" + document.readyState + " hookInstalled=" + hookInstalled +
     " autoapproveModule=" + (window.__museAutoApprove ? window.__museAutoApprove.version : "MISSING") +
     " quotaModule=" + (window.__museQuotaProbe ? window.__museQuotaProbe.version : "MISSING") +
+    " taskprobeModule=" + (window.__museTaskProbe ? window.__museTaskProbe.version : "MISSING") +
     " port=" + !!port);
 })();
