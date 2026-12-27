@@ -240,6 +240,12 @@ public class MainActivity extends AppCompatActivity {
     private final Map<Long, List<TextView>> previewPlaceholders = new ConcurrentHashMap<>();
     private long lastPreviewCaptureAtMs;
     private boolean previewCaptureInFlight;
+    // gecko19: capturePixels 无完成超时，一次挂起会让 inFlight 永久为真、
+    // 实时定时器每 tick 都 skip——表现为开关开但小窗永不刷新。加序号+看门狗。
+    private long previewCaptureSeq;
+    private long previewCaptureStartedAtMs;
+    private static final long PREVIEW_CAPTURE_TIMEOUT_MS = 3_500L;
+    private long previewRealtimeTickCount;
     // gecko16/17: 左栏小窗实时刷新，左上角闪电开关控制（持久化，默认开）。
     // 开=持续 1s 高频抓帧不考虑耗电：竖屏/抽屉遮挡/退后台都不停表
     // （无小窗时只更新缓存不显示）；关=停定时只留静态帧。
@@ -263,6 +269,13 @@ public class MainActivity extends AppCompatActivity {
                         + " drawerOpen=" + isDrawerOpenForPreview());
                 return;
             }
+            previewRealtimeTickCount++;
+            DiagLog.log("[realtime]", "timer tick #" + previewRealtimeTickCount
+                    + " live=" + previewLiveEnabled
+                    + " acct=" + (store != null ? store.getCurrentId() : -1)
+                    + " previewMode=" + railPreviewMode
+                    + " inFlight=" + previewCaptureInFlight
+                    + " themeGen=" + previewThemeGen);
             captureCurrentPreview("realtime");
             previewHandler.postDelayed(this, PREVIEW_REALTIME_INTERVAL_MS);
         }
@@ -298,6 +311,9 @@ public class MainActivity extends AppCompatActivity {
         previewLiveEnabled = enabled;
         if (store != null) store.setPreviewLiveEnabled(enabled);
         refreshLivePreviewButton();
+        DiagLog.log("[realtime]", "toggle state=" + (enabled ? "on" : "off")
+                + " persisted=" + (store != null && store.isPreviewLiveEnabled() == enabled)
+                + " accounts=" + previewAccountsState());
         DiagLog.log("[preview]", "live-toggle enabled=" + enabled
                 + " reason=" + reason
                 + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS
@@ -316,6 +332,10 @@ public class MainActivity extends AppCompatActivity {
                 previewRealtimeRunning = true;
                 previewHandler.removeCallbacks(previewRefreshRunnable);
                 previewHandler.postDelayed(previewRefreshRunnable, 600L);
+                DiagLog.log("[realtime]", "timer " + (wasRunning ? "kick" : "start")
+                        + " reason=" + reason + " live=" + previewLiveEnabled
+                        + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS
+                        + " accounts=" + previewAccountsState());
                 DiagLog.log("[preview]", "refresh " + (wasRunning ? "kick" : "start")
                         + " reason=" + reason
                         + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS
@@ -352,14 +372,33 @@ public class MainActivity extends AppCompatActivity {
         previewHandler.removeCallbacks(previewRefreshRunnable);
     }
 
-    /** 采样帧签名：16x16 网格像素哈希，够判断页面是否变化，开销可忽略。 */
+    /** [realtime] 每账号预览状态摘要：缓存/世代/视图数/签名。 */
+    private String previewAccountsState() {
+        if (store == null) return "[]";
+        StringBuilder sb = new StringBuilder("[");
+        for (Account a : store.all()) {
+            if (sb.length() > 1) sb.append(',');
+            List<ImageView> imgs = previewViews.get(a.id);
+            sb.append(a.id)
+              .append(a.id == store.getCurrentId() ? "*" : "")
+              .append(":cache=").append(previewCache.containsKey(a.id) ? 1 : 0)
+              .append("/gen=").append(previewCacheGen.get(a.id))
+              .append("/views=").append(imgs != null ? imgs.size() : 0)
+              .append("/sig=").append(previewFrameSig.containsKey(a.id) ? 1 : 0);
+        }
+        return sb.append(']').toString();
+    }
+
+    /** 采样帧签名：32x32 网格像素哈希（gecko19 由 16x16 加密，
+     *  小字/流式增量变化不再落在采样点之间被误判 unchanged）。 */
     private static long previewFrameSignature(Bitmap bmp) {
         long h = 1469598103934665603L;
         int w = bmp.getWidth(), ht = bmp.getHeight();
-        for (int gy = 0; gy < 16; gy++) {
-            int y = Math.min(ht - 1, (gy * ht) / 16);
-            for (int gx = 0; gx < 16; gx++) {
-                int x = Math.min(w - 1, (gx * w) / 16);
+        h ^= ((long) w << 32) | ht;
+        for (int gy = 0; gy < 32; gy++) {
+            int y = Math.min(ht - 1, (gy * ht) / 32);
+            for (int gx = 0; gx < 32; gx++) {
+                int x = Math.min(w - 1, (gx * w) / 32);
                 h ^= bmp.getPixel(x, y) & 0xffffffffL;
                 h *= 1099511628211L;
             }
@@ -7435,7 +7474,21 @@ public class MainActivity extends AppCompatActivity {
         if (acct < 0) return false;
         long now = SystemClock.uptimeMillis();
         long minIntervalMs = "realtime".equals(reason) ? 800L : 2_000L;
+        // gecko19 看门狗：在途抓帧超 3.5s 未回调视为挂起，复位放行新抓帧，
+        // 旧帧回来时按序号丢弃，不再让一次挂起杀死整个实时链路。
+        if (previewCaptureInFlight
+                && now - previewCaptureStartedAtMs >= PREVIEW_CAPTURE_TIMEOUT_MS) {
+            DiagLog.log("[realtime]", "capture timeout-reset acct=" + acct
+                    + " reason=" + reason + " seq=" + previewCaptureSeq
+                    + " ageMs=" + (now - previewCaptureStartedAtMs));
+            previewCaptureInFlight = false;
+            previewCaptureSeq++;
+        }
         if (previewCaptureInFlight || (!force && now - lastPreviewCaptureAtMs < minIntervalMs)) {
+            DiagLog.log("[realtime]", "capture skipped acct=" + acct + " reason=" + reason
+                    + " inFlight=" + previewCaptureInFlight
+                    + " sinceLastMs=" + (now - lastPreviewCaptureAtMs)
+                    + " minIntervalMs=" + minIntervalMs);
             DiagLog.log("[preview]", "refresh skip reason=" + reason + " acct=" + acct
                     + " inFlight=" + previewCaptureInFlight
                     + " sinceLastMs=" + (now - lastPreviewCaptureAtMs)
@@ -7443,10 +7496,24 @@ public class MainActivity extends AppCompatActivity {
             return false;
         }
         previewCaptureInFlight = true;
+        previewCaptureStartedAtMs = now;
         lastPreviewCaptureAtMs = now;
         final long frameGen = previewThemeGen;
-        geckoEngine.captureCurrentPreview(bmp -> {
+        final long seq = ++previewCaptureSeq;
+        DiagLog.log("[realtime]", "capture start acct=" + acct + " reason=" + reason
+                + " seq=" + seq + " live=" + previewLiveEnabled
+                + " previewMode=" + railPreviewMode + " themeGen=" + frameGen
+                + " accounts=" + previewAccountsState());
+        geckoEngine.captureCurrentPreview(bmp -> previewHandler.post(() -> {
+            if (seq != previewCaptureSeq) {
+                DiagLog.log("[realtime]", "capture late-discard acct=" + acct
+                        + " seq=" + seq + " currentSeq=" + previewCaptureSeq);
+                return;
+            }
             previewCaptureInFlight = false;
+            DiagLog.log("[realtime]", "capture ok acct=" + acct + " seq=" + seq
+                    + " size=" + bmp.getWidth() + "x" + bmp.getHeight()
+                    + " costMs=" + (SystemClock.uptimeMillis() - previewCaptureStartedAtMs));
             // gecko14: 抓帧期间切了主题或切了账号，这帧已不是当前
             // 主题/账号的画面，丢弃不显示不回写，防止旧主题残留。
             if (frameGen != previewThemeGen || store.getCurrentId() != acct) {
@@ -7475,7 +7542,20 @@ public class MainActivity extends AppCompatActivity {
                 boolean frameChanged = prevSig == null || prevSig != sig
                         || previewCache.get(acct) == null;
                 previewFrameSig.put(acct, sig);
-                if (!frameChanged && "realtime".equals(reason)) {
+                DiagLog.log("[realtime]", "hash acct=" + acct + " seq=" + seq
+                        + " changed=" + frameChanged
+                        + " sig=" + Long.toHexString(sig)
+                        + " prevSig=" + (prevSig != null ? Long.toHexString(prevSig) : "none"));
+                // gecko19: 签名未变但左栏视图还没挂上图（重渲染/占位中）时
+                // 不能 skip，否则缓存有帧、UI 永远占位，看起来像没刷新。
+                boolean uiShowing = false;
+                List<ImageView> curImgs = previewViews.get(acct);
+                if (curImgs != null) for (ImageView iv : curImgs) {
+                    if (iv.isAttachedToWindow() && iv.getDrawable() != null) uiShowing = true;
+                }
+                if (!frameChanged && "realtime".equals(reason) && uiShowing) {
+                    DiagLog.log("[realtime]", "ui skipped acct=" + acct
+                            + " reason=hash-unchanged uiShowing=true");
                     DiagLog.log("[preview]", "refresh unchanged acct=" + acct
                             + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS
                             + " themeGen=" + frameGen);
@@ -7521,22 +7601,43 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }, "preview-save").start();
                 List<ImageView> imgs = previewViews.get(acct);
-                if (imgs != null) for (ImageView img : imgs) img.setImageBitmap(scaled);
+                int applied = 0, attached = 0;
+                if (imgs != null) for (ImageView img : imgs) {
+                    img.setImageBitmap(scaled);
+                    img.invalidate();
+                    applied++;
+                    if (img.isAttachedToWindow()) attached++;
+                }
                 List<TextView> phs = previewPlaceholders.get(acct);
                 if (phs != null) for (TextView ph : phs) ph.setVisibility(View.GONE);
+                DiagLog.log("[realtime]", "ui " + (attached > 0 ? "applied" : "skipped")
+                        + " acct=" + acct + " seq=" + seq
+                        + " views=" + applied + " attached=" + attached
+                        + (attached > 0 ? "" : " reason=no-attached-preview-view")
+                        + " previewMode=" + railPreviewMode
+                        + " accounts=" + previewAccountsState());
                 DiagLog.log("[preview]", "refresh hit acct=" + acct + " reason=" + reason
                         + " changed=" + frameChanged
                         + " size=" + scaled.getWidth() + "x" + scaled.getHeight()
                         + " themeGen=" + frameGen);
             } catch (Exception e) {
+                DiagLog.log("[realtime]", "capture process FAILED acct=" + acct
+                        + " seq=" + seq + " " + e.getClass().getSimpleName());
                 DiagLog.log("[preview]", "cache FAILED acct=" + acct + " "
                         + e.getClass().getSimpleName());
             }
-        }, fail -> {
+        }), fail -> previewHandler.post(() -> {
+            if (seq != previewCaptureSeq) {
+                DiagLog.log("[realtime]", "capture late-fail-discard acct=" + acct
+                        + " seq=" + seq + " fail=" + fail);
+                return;
+            }
             previewCaptureInFlight = false;
+            DiagLog.log("[realtime]", "capture fail acct=" + acct + " seq=" + seq
+                    + " reason=" + reason + " fail=" + fail);
             DiagLog.log("[preview]", "capture-fail acct=" + acct + " reason=" + reason
                     + " fail=" + fail + " themeGen=" + frameGen);
-        });
+        }));
         return true;
     }
 
