@@ -37,6 +37,8 @@
     function emit(kind, msg) {
       try { window.postMessage({ __muse: nonce, type: "diag", kind: kind, text: String(msg).slice(0, 600) }, "*"); } catch (e) {}
     }
+    // 页面脚本（AutoApprove/TaskProbe 等）统一 diag 出口 -> DiagLog
+    window.__museDiagLog = function (kind, msg) { emit(kind, msg); };
     var budget = { ok: 300 };
     function netOk() { if (budget.ok > 0) { budget.ok--; return true; } return false; }
 
@@ -295,6 +297,7 @@
       methods.forEach(function (m) {
         obj[m] = function () {
           var args = Array.prototype.slice.call(arguments);
+          if (m !== "onChunk" && m !== "onMediaChunk") emit("bridge", name + "." + m);
           window.postMessage({ __muse: nonce, type: "bridge", name: name, method: m, args: args }, "*");
         };
       });
@@ -325,10 +328,10 @@
       } catch (e) { error = String(e && e.message || e); }
       reply(result, error);
       function reply(v, err) {
-        var out;
-        try { out = v === undefined ? null : (typeof v === "string" ? v : JSON.stringify(v)); }
-        catch (e) { out = String(v); }
-        window.postMessage({ __muse: nonce, type: "eval-result", id: d.id, result: out, error: err }, "*");
+        var out, kind = typeof v;
+        try { out = v === undefined ? null : (kind === "string" || kind === "number" || kind === "boolean" ? v : JSON.stringify(v)); }
+        catch (e) { out = String(v); kind = "string"; }
+        window.postMessage({ __muse: nonce, type: "eval-result", id: d.id, result: out, kind: kind, error: err }, "*");
       }
     });
 
@@ -346,6 +349,7 @@
 
   // 页面 -> native（diag / eval-result）
   window.addEventListener("message", function (ev) {
+    if (ev.source !== window) return;
     var d = ev.data;
     if (!d || d.__muse !== NONCE) return;
     if (d.type === "diag") diag(d.kind || "js", d.text || "");
@@ -353,7 +357,7 @@
       send({ type: "bridge", name: d.name, method: d.method, args: d.args, url: safeUrl(location.href) });
     }
     else if (d.type === "eval-result") {
-      send({ type: "eval-result", id: d.id, result: d.result, error: d.error, url: safeUrl(location.href) });
+      send({ type: "eval-result", id: d.id, result: d.result, kind: d.kind, error: d.error, url: safeUrl(location.href) });
     }
   });
 
@@ -393,5 +397,8 @@
     }
   } catch (e) { diag("caps", "probe-failed " + e.message); }
 
+  // hello：native 据此只把顶层 frame 的 port 注册为 eval 通道，
+  // 避免 iframe（cvm 等）后连接覆盖顶层 port 导致探针/自动同意脚本落进 iframe。
+  send({ type: "content-hello", top: window === window.top, url: safeUrl(location.href) });
   diag("content", "loaded url=" + safeUrl(location.href) + " top=" + (window === window.top));
 })();
