@@ -21,7 +21,7 @@
             <!-- 左侧账号小窗栏（默认态即小窗预览整宽排列，超屏上下滑） -->
             <LinearLayout
                 android:id="@+id/rail"
-                android:layout_width="172dp"
+                android:layout_width="212dp"
                 android:layout_height="match_parent"
                 android:background="@color/rail_bg"
                 android:orientation="vertical"
