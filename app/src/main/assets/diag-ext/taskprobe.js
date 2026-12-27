@@ -10,7 +10,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.5-isolated';
+  var VERSION = '1.6-isolated';
   if (window.__museTaskProbe && window.__museTaskProbe.version === VERSION) {
     return;
   }
@@ -24,7 +24,11 @@
   var QUIET_FALLBACK_MS = 12000;
   var STREAM_STALE_MS = 30000;
   var IDLE_APPROVAL_DEBOUNCE_MS = 600;
-  var RE_STOP_BTN = /^(stop|stop generating|停止|停止生成|取消生成|abort)$/i;
+  var STOP_MISSING_COMPLETE_MS = 6000;
+  var HEARTBEAT_MS = 30000;
+  var IDLE_CONFIRM_POLLS = 2;
+  var RE_STOP_BTN = /^(stop|stop generating|stop generating response|stop response|停止|停止生成|停止生成回复|取消生成|abort)$/i;
+  var RE_REJECT_WORD = /^(拒绝|不允许|取消|deny|reject|decline|disallow)$/i;
   var RE_SEND_BTN = /(send|submit|发送|提交|重试|重新生成|regenerate|retry|arrow-up|paper-plane)/i;
   var RE_REVIEW_WORD = /^(允许|允许一次|仅允许一次|始终允许|总是允许|永远允许|始终允许此站点|总是允许此站点|审核|批准|allow|allow once|always allow|always allow this site|approve|review)$/i;
   var RE_IGNORE_URL = /\.(js|css|png|jpg|jpeg|webp|svg|woff2?|ico|map)(\?|$)|telemetry|analytics|beacon|metrics|heartbeat|favicon/i;
@@ -44,6 +48,10 @@
   var lastStreamActivityAt = 0;
   var lastDomChangedAt = 0;
   var lastObservedUrl = '';
+  var stopMissingSince = 0;
+  var lastHeartbeatAt = 0;
+  var idleCandidateKind = '';
+  var idleCandidateCount = 0;
 
   function norm(s) {
     return (s || '').replace(/\s+/g, ' ').trim();
@@ -60,10 +68,11 @@
       type: payload.type,
       url: payload.url || (window.location ? window.location.href : ''),
       title: payload.title || '',
-      summary: payload.summary || ''
+      summary: payload.summary || '',
+      source: payload.source || ''
     };
     var raw = JSON.stringify(msg);
-    diagLog('stage=emit type=' + msg.type + ' title=' + String(msg.title || '').slice(0, 48));
+    diagLog('stage=emit type=' + msg.type + ' source=' + (msg.source || '-') + ' title=' + String(msg.title || '').slice(0, 48));
     try {
       if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
         window.chrome.webview.postMessage(raw);
@@ -236,7 +245,17 @@
     if (!el || !el.isConnected || !el.getClientRects) return false;
     var r = el.getBoundingClientRect();
     if (!r || r.width <= 0 || r.height <= 0) return false;
+    // gecko11: 历史卡/离屏/透明残留控件不算可见，防空闲账号误报 started/review。
+    var vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+    if (vw > 0 && (r.right <= 0 || r.left >= vw)) return false;
+    if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) return false;
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.closest && el.closest('[aria-hidden="true"], [inert]')) return false;
+    try {
+      var cs = window.getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+      if (parseFloat(cs.opacity || '1') <= 0.05) return false;
+    } catch (e) {}
     return true;
   }
 
@@ -249,8 +268,7 @@
       var lbl = norm(b.getAttribute('aria-label') || b.getAttribute('title') || '');
       var tid = norm(b.getAttribute('data-testid') || '');
       if ((t && RE_STOP_BTN.test(t)) || (lbl && RE_STOP_BTN.test(lbl))) return true;
-      if (/stop|停止/i.test(lbl) && lbl.length <= 24) return true;
-      if (/stop|cancel-generation/i.test(tid)) return true;
+      if (/(^|[-_])(stop|cancel-generation)([-_]|$)/i.test(tid) && !/stopped/i.test(tid)) return true;
     }
     return false;
   }
@@ -267,15 +285,19 @@
         if (isVisibleControl(cardBtns[j])) return true;
       }
     }
-    var scopes = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [class*="modal"], [class*="dialog"], [class*="panel"], [class*="approval"], [class*="permission"], [class*="banner"]');
+    var scopes = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [class*="modal"], [class*="dialog"], [class*="approval"], [class*="permission"]');
     for (var s = 0; s < scopes.length; s++) {
       var btns = scopes[s].querySelectorAll('button, [role="button"]');
+      var hasReview = false, hasReject = false;
       for (var i = 0; i < btns.length; i++) {
         var b = btns[i];
         if (!isVisibleControl(b)) continue;
         var t = norm(b.textContent).replace(/[▾⌄▼∨⌵▽]/g, '').trim();
-        if (t && RE_REVIEW_WORD.test(t)) return true;
+        if (t && RE_REVIEW_WORD.test(t)) hasReview = true;
+        if (t && RE_REJECT_WORD.test(t)) hasReject = true;
       }
+      // gecko11: 通用容器须同时有允许+拒绝才算审批卡，孤立「审核」按钮不误报。
+      if (hasReview && hasReject) return true;
     }
     return false;
   }
@@ -316,7 +338,7 @@
     }
   }
 
-  function beginTask(promptTitle) {
+  function beginTask(promptTitle, source) {
     var now = Date.now();
     var href = window.location ? window.location.href : '';
     taskActive = true;
@@ -327,8 +349,11 @@
     lastObservedUrl = href;
     lastDomChangedAt = now;
     lastStreamActivityAt = now;
+    stopMissingSince = 0;
+    lastHeartbeatAt = now;
+    idleCandidateKind = ''; idleCandidateCount = 0;
     startActiveTracking();
-    emit({ type: 'started', url: href, title: currentTitle, summary: '正在生成回复…' });
+    emit({ type: 'started', source: source || 'send', url: href, title: currentTitle, summary: '正在生成回复…' });
   }
 
   function onKeyDown(e) {
@@ -340,7 +365,7 @@
     if (!isComposer) return;
     var txt = composerValue(target);
     if (!txt) return;
-    beginTask(txt);
+    beginTask(txt, 'send-enter');
   }
 
   function onClick(e) {
@@ -354,7 +379,7 @@
     if (btn.type === 'submit' || RE_SEND_BTN.test(sig)) {
       var txt = findComposerNear(btn);
       if (txt || /(重试|重新生成|regenerate|retry)/i.test(sig)) {
-        beginTask(txt || currentTitle || '重新生成任务');
+        beginTask(txt || currentTitle || '重新生成任务', 'send-click');
       }
     }
   }
@@ -388,9 +413,12 @@
         lastDomChangedAt = now;
         lastStreamActivityAt = now;
         startActiveTracking();
-        emit({ type: 'review', url: href, title: currentTitle, summary: '等待审核确认' });
+        diagLog('stage=probe-idle-detect approval confirmed begin review source=idle-review');
+        emit({ type: 'review', source: 'idle-review', url: href, title: currentTitle, summary: '等待审核确认' });
+      } else {
+        diagLog('stage=probe-filter idle-review dropped reason=not-visible-on-recheck');
       }
-    }, IDLE_APPROVAL_DEBOUNCE_MS);
+    }, IDLE_APPROVAL_DEBOUNCE_MS + 1500);
   }
 
   function poll() {
@@ -408,17 +436,23 @@
       emit({ type: 'progress', url: href, title: currentTitle, summary: '正在生成回复…' });
     }
 
+    if (now - lastHeartbeatAt >= HEARTBEAT_MS) {
+      lastHeartbeatAt = now;
+      emit({ type: 'progress', source: 'heartbeat', url: href || currentTaskUrl, title: currentTitle, summary: '正在生成回复…' });
+    }
     var approvalVisible = hasVisibleApprovalPrompt();
     if (approvalVisible) {
+      stopMissingSince = 0;
       if (!reviewReportedForTask) {
         reviewReportedForTask = true;
-        emit({ type: 'review', url: href || currentTaskUrl, title: currentTitle, summary: '等待审核确认' });
+        emit({ type: 'review', source: 'poll-review', url: href || currentTaskUrl, title: currentTitle, summary: '等待审核确认' });
       }
       return;
     }
 
     var stopVisible = hasVisibleStopButton();
     if (stopVisible || inFlightStreams > 0) {
+      stopMissingSince = 0;
       if (reviewReportedForTask) {
         reviewReportedForTask = false;
         emit({ type: 'progress', url: href || currentTaskUrl, title: currentTitle, summary: '正在生成回复…' });
@@ -426,17 +460,25 @@
       return;
     }
 
+    if (!stopMissingSince) stopMissingSince = now;
     var elapsed = now - taskStartedAt;
     var domQuiet = now - lastDomChangedAt;
     var netQuiet = now - lastStreamActivityAt;
-    if (elapsed >= MIN_ACTIVE_MS && ((domQuiet >= QUIET_COMPLETE_MS && netQuiet >= 2500) || domQuiet >= QUIET_FALLBACK_MS)) {
+    var stopMissingMs = now - stopMissingSince;
+    // gecko11: 停止按钮持续消失即完成，不再被无关 DOM 变动（时钟/预览）无限拖住。
+    var completeReason = stopMissingMs >= STOP_MISSING_COMPLETE_MS ? 'stop-missing'
+      : ((domQuiet >= QUIET_COMPLETE_MS && netQuiet >= 2500) || domQuiet >= QUIET_FALLBACK_MS) ? 'dom-quiet' : '';
+    if (elapsed >= MIN_ACTIVE_MS && completeReason) {
+      diagLog('stage=probe-complete reason=' + completeReason + ' elapsed=' + elapsed
+        + ' stopMissingMs=' + stopMissingMs + ' domQuiet=' + domQuiet);
       var doneUrl = href || currentTaskUrl;
       var doneTitle = currentTitle;
       taskActive = false;
       currentTitle = '';
       reviewReportedForTask = false;
       stopActiveTracking();
-      emit({ type: 'completed', url: doneUrl, title: doneTitle, summary: extractLastSnippet() || '回复已完成' });
+      stopMissingSince = 0;
+      emit({ type: 'completed', source: completeReason, url: doneUrl, title: doneTitle, summary: extractLastSnippet() || '回复已完成' });
     }
   }
 
@@ -461,17 +503,29 @@
     }
     // 兜底有数据：任务在探针启动前已开始/发送点击没被捕获时，
     // 停止按钮可见即视为生成中，补一条 started，后续 poll 判完成。
-    if (hasVisibleStopButton()) {
-      diagLog('stage=probe-idle-detect stop-button visible, begin task');
-      beginTask(currentTitle || '生成中任务');
-    } else if (hasVisibleApprovalPrompt()) {
-      diagLog('stage=probe-idle-detect approval visible, begin review');
+    var kind = hasVisibleStopButton() ? 'stop' : (hasVisibleApprovalPrompt() ? 'review' : '');
+    if (!kind) {
+      if (idleCandidateKind) diagLog('stage=probe-filter idle-' + idleCandidateKind + ' dropped reason=not-confirmed count=' + idleCandidateCount);
+      idleCandidateKind = ''; idleCandidateCount = 0;
+      return;
+    }
+    if (idleCandidateKind === kind) idleCandidateCount++;
+    else { idleCandidateKind = kind; idleCandidateCount = 1; }
+    diagLog('stage=probe-idle-candidate kind=' + kind + ' count=' + idleCandidateCount + '/' + IDLE_CONFIRM_POLLS);
+    if (idleCandidateCount < IDLE_CONFIRM_POLLS) return;
+    idleCandidateKind = ''; idleCandidateCount = 0;
+    if (kind === 'stop') {
+      diagLog('stage=probe-idle-detect stop-button confirmed, begin task source=idle-stop');
+      beginTask(currentTitle || '生成中任务', 'idle-stop');
+    } else {
+      diagLog('stage=probe-idle-detect approval confirmed, begin review source=idle-review');
       var href = window.location ? window.location.href : '';
       taskActive = true; taskStartedAt = Date.now(); currentTaskUrl = href;
       currentTitle = currentTitle || '等待审批'; reviewReportedForTask = true;
       lastObservedUrl = href; lastDomChangedAt = Date.now(); lastStreamActivityAt = Date.now();
+      stopMissingSince = 0; lastHeartbeatAt = Date.now();
       startActiveTracking();
-      emit({ type: 'review', url: href, title: currentTitle, summary: '等待审核确认' });
+      emit({ type: 'review', source: 'idle-review', url: href, title: currentTitle, summary: '等待审核确认' });
     }
   }
 
@@ -507,6 +561,7 @@
     currentTitle = '';
     reviewReportedForTask = false;
     inFlightStreams = 0;
+    stopMissingSince = 0; idleCandidateKind = ''; idleCandidateCount = 0;
     document.removeEventListener('keydown', onKeyDown, true);
     document.removeEventListener('click', onClick, true);
     stopActiveTracking();
