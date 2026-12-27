@@ -118,13 +118,8 @@ public final class GeckoEngine {
     private final Host host;
     private final GeckoView view;
     private final FrameLayout container;
-    // gecko20: 后台账号实时抓帧兜底的隐藏 GeckoView（压在主 view 下），
-    // captureTab 失败时轮换挂后台 session 抓帧，不动当前显示。
-    private GeckoView hiddenView;
-    private long hiddenViewAccountId = -1L;
-    private final java.util.ArrayDeque<Runnable> hiddenCaptureQueue =
-            new java.util.ArrayDeque<>();
-    private boolean hiddenCaptureBusy;
+    // gecko21: 隐藏 GeckoView 轮换抓帧已回退（抢 session display 所有权
+    // 致窗口跳变/点哪个都是最后挂的账号）。后台只 captureTab，失败静态帧。
     private static final class PendingCapture {
         final long accountId; final Consumer<Bitmap> onOk;
         final Consumer<String> onFail; boolean done;
@@ -352,7 +347,10 @@ public final class GeckoEngine {
 
     private void showSession(@NonNull GeckoSession s) {
         DiagLog.log("[switch]", "showSession acct=" + accountOf(s)
-                + " sameAsCurrent=" + (view.getSession() == s));
+                + " sameAsCurrent=" + (view.getSession() == s)
+                + " current=" + currentAccountId + " source=activate");
+        DiagLog.log("[focus]", "showSession acct=" + accountOf(s)
+                + " focusBefore=" + view.hasFocus() + " source=activate");
         view.setSession(s);
         canGoBack = false;
         canGoForward = false;
@@ -386,7 +384,8 @@ public final class GeckoEngine {
     /** 关闭账号 session（保留 contextId 数据，登录态可恢复）。 */
     public void closeAccount(long accountId) {
         GeckoSession s = sessions.remove(accountId);
-        DiagLog.log("[switch]", "close acct=" + accountId + " hadSession=" + (s != null)
+        DiagLog.log("[switch]", "close acct=" + accountId + " source=closeAccount"
+                + " hadSession=" + (s != null)
                 + " sessions=" + sessions.size() + "/" + maxAliveSessions);
         if (s != null) closeSessionTree(accountId, s);
         if (currentAccountId == accountId) currentAccountId = -1L;
@@ -1040,10 +1039,11 @@ public final class GeckoEngine {
                         Bitmap fb = bmp;
                         mainHandler.post(() -> pc.onOk.accept(fb));
                     } else {
-                        // captureTab 失败/空帧：隐藏 GeckoView 轮换兜底
                         String reason = err.isEmpty() ? "captureTab-empty" : err;
-                        mainHandler.post(() -> captureViaHiddenView(
-                                pc.accountId, pc.onOk, pc.onFail, reason));
+                        DiagLog.log("[realtime]", "capture acct=" + pc.accountId
+                                + " fail reason=" + DiagLog.sanitize(reason)
+                                + " fallback=static current=" + currentAccountId);
+                        mainHandler.post(() -> pc.onFail.accept(reason + "-static"));
                     }
                 }
                 break;
@@ -1620,8 +1620,9 @@ public final class GeckoEngine {
         WebExtension.Port port = contentPorts.get(s);
         if (port == null) {
             DiagLog.log("[realtime]", "capture acct=" + accountId
-                    + " captureTab skipped reason=no-content-port fallback=hidden-view");
-            captureViaHiddenView(accountId, onOk, onFail, "no-content-port");
+                    + " captureTab skipped reason=no-content-port fallback=static"
+                    + " current=" + currentAccountId);
+            onFail.accept("no-content-port-static");
             return;
         }
         long id = evalSeq.getAndIncrement();
@@ -1632,8 +1633,8 @@ public final class GeckoEngine {
             if (p != null && !p.done) {
                 p.done = true;
                 DiagLog.log("[realtime]", "captureTab timeout acct=" + accountId
-                        + " id=" + id + " fallback=hidden-view");
-                captureViaHiddenView(accountId, onOk, onFail, "captureTab-timeout");
+                        + " id=" + id + " fallback=static current=" + currentAccountId);
+                onFail.accept("captureTab-timeout-static");
             }
         }, 900L);
         try {
@@ -1646,116 +1647,8 @@ public final class GeckoEngine {
         } catch (Exception e) {
             pendingCaptures.remove(id);
             DiagLog.log("[realtime]", "captureTab dispatch FAILED acct=" + accountId
-                    + " " + e.getClass().getSimpleName() + " fallback=hidden-view");
-            captureViaHiddenView(accountId, onOk, onFail,
-                    "dispatch-" + e.getClass().getSimpleName());
-        }
-    }
-
-    /** 隐藏 GeckoView 轮换抓后台 session：串行队列，每帧挂 session
-     *  等一小段时间让合成器出帧再 capturePixels。隐藏 view 压在主
-     *  view 下面同尺寸，不可见、不抢焦点、不改当前账号。 */
-    private void captureViaHiddenView(long accountId,
-                                      @NonNull Consumer<Bitmap> onOk,
-                                      @NonNull Consumer<String> onFail,
-                                      @NonNull String fallbackReason) {
-        mainHandler.post(() -> {
-            hiddenCaptureQueue.add(() -> doHiddenCapture(
-                    accountId, onOk, onFail, fallbackReason));
-            pumpHiddenCaptureQueue();
-        });
-    }
-
-    private void pumpHiddenCaptureQueue() {
-        if (hiddenCaptureBusy) return;
-        Runnable next = hiddenCaptureQueue.poll();
-        if (next == null) return;
-        hiddenCaptureBusy = true;
-        next.run();
-    }
-
-    private void doHiddenCapture(long accountId,
-                                 @NonNull Consumer<Bitmap> onOk,
-                                 @NonNull Consumer<String> onFail,
-                                 @NonNull String fallbackReason) {
-        Runnable finish = () -> {
-            hiddenCaptureBusy = false;
-            pumpHiddenCaptureQueue();
-        };
-        try {
-            GeckoSession s = sessions.get(accountId);
-            if (s == null) {
-                DiagLog.log("[realtime]", "hidden-capture acct=" + accountId
-                        + " fail reason=no-session fallbackFrom=" + fallbackReason);
-                onFail.accept("no-session");
-                finish.run();
-                return;
-            }
-            if (accountId == currentAccountId) {
-                // 排队期间切成了当前账号：直接主 view 抓
-                finish.run();
-                captureCurrentPreview(onOk, onFail);
-                return;
-            }
-            if (hiddenView == null) {
-                hiddenView = new GeckoView(activity);
-                hiddenView.setLayoutParams(new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-                // 压在主 view 下面：同尺寸有 surface，但用户看不见
-                container.addView(hiddenView, 0);
-                DiagLog.log("[realtime]", "hidden-view created");
-            }
-            boolean sameSession = hiddenViewAccountId == accountId;
-            if (!sameSession) {
-                try { hiddenView.releaseSession(); } catch (Exception ignored) {}
-                hiddenView.setSession(s);
-                hiddenViewAccountId = accountId;
-                s.setActive(true);
-            }
-            DiagLog.log("[realtime]", "hidden-capture start acct=" + accountId
-                    + " sameSession=" + sameSession
-                    + " fallbackFrom=" + fallbackReason);
-            // 刚挂上 session 需等合成器出首帧；同 session 可短等
-            mainHandler.postDelayed(() -> {
-                if (accountId == currentAccountId) {
-                    finish.run();
-                    captureCurrentPreview(onOk, onFail);
-                    return;
-                }
-                try {
-                    hiddenView.capturePixels().accept(bmp -> mainHandler.post(() -> {
-                        finish.run();
-                        if (bmp != null && bmp.getWidth() > 0 && bmp.getHeight() > 0) {
-                            DiagLog.log("[realtime]", "hidden-capture ok acct="
-                                    + accountId + " size=" + bmp.getWidth()
-                                    + "x" + bmp.getHeight());
-                            onOk.accept(bmp);
-                        } else {
-                            DiagLog.log("[realtime]", "hidden-capture acct="
-                                    + accountId + " fail reason=empty-bitmap");
-                            onFail.accept("hidden-empty-bitmap");
-                        }
-                    }), err -> mainHandler.post(() -> {
-                        finish.run();
-                        String reason = err != null
-                                ? err.getClass().getSimpleName() : "null";
-                        DiagLog.log("[realtime]", "hidden-capture acct=" + accountId
-                                + " fail reason=" + reason);
-                        onFail.accept("hidden-" + reason);
-                    }));
-                } catch (Exception e) {
-                    finish.run();
-                    DiagLog.log("[realtime]", "hidden-capture acct=" + accountId
-                            + " fail reason=" + e.getClass().getSimpleName());
-                    onFail.accept("hidden-" + e.getClass().getSimpleName());
-                }
-            }, sameSession ? 60L : 280L);
-        } catch (Exception e) {
-            DiagLog.log("[realtime]", "hidden-capture acct=" + accountId
-                    + " fail reason=" + e.getClass().getSimpleName());
-            onFail.accept("hidden-" + e.getClass().getSimpleName());
-            finish.run();
+                    + " " + e.getClass().getSimpleName() + " fallback=static");
+            onFail.accept("dispatch-static-" + e.getClass().getSimpleName());
         }
     }
 
@@ -1921,6 +1814,8 @@ public final class GeckoEngine {
         pendingFilePrompt = null;
         pendingAndroidPermCallback = null;
         ioExecutor.shutdownNow();
+        DiagLog.log("[switch]", "engine-destroy source=activity-destroy sessions=0"
+                + " current=" + currentAccountId);
         DiagLog.log("[gecko]", "engine destroyed (runtime kept)");
     }
 }
