@@ -8,6 +8,7 @@ import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.ContextThemeWrapper;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -238,6 +239,9 @@ public class MainActivity extends AppCompatActivity {
     private final Map<Long, Long> previewCacheGen = new ConcurrentHashMap<>();
     private final Map<Long, List<ImageView>> previewViews = new ConcurrentHashMap<>();
     private final Map<Long, List<TextView>> previewPlaceholders = new ConcurrentHashMap<>();
+    private final Map<Long, List<TextView>> previewBadges = new ConcurrentHashMap<>();
+    /** 最近帧来源：capturePixels/captureTab=真截图，dom-fallback/static=降级角标。 */
+    private final Map<Long, String> previewSourceByAccount = new ConcurrentHashMap<>();
     // gecko20: 抓帧状态按账号隔离（全账号实时），一个账号挂起不堵其他账号。
     private final Map<Long, Long> previewLastCaptureAtMs = new ConcurrentHashMap<>();
     private final Map<Long, Boolean> previewCaptureInFlightMap = new ConcurrentHashMap<>();
@@ -252,13 +256,13 @@ public class MainActivity extends AppCompatActivity {
     private final Map<Long, Integer> loginFalseStreak = new ConcurrentHashMap<>();
     private static final long LOGIN_QUOTA_EVIDENCE_TTL_MS = 30L * 60L * 1000L;
     private static final int LOGIN_FALSE_FLIP_THRESHOLD = 3;
-    private static final long PREVIEW_CAPTURE_TIMEOUT_MS = 3_500L;
+    private static final long PREVIEW_CAPTURE_TIMEOUT_MS = 5_000L;
     private long previewRealtimeTickCount;
     // gecko16/17: 左栏小窗实时刷新，左上角闪电开关控制（持久化，默认开）。
     // 开=持续 1s 高频抓帧不考虑耗电：竖屏/抽屉遮挡/退后台都不停表
     // （无小窗时只更新缓存不显示）；关=停定时只留静态帧。
-    // gecko20: 当前账号 capturePixels，后台账号 captureTab/隐藏 view，
-    // 全部已开账号每秒实时。
+    // gecko22: 当前账号 capturePixels，后台账号 captureTab/DOM 预览，
+    // 全部已开账号每秒实时；绝不隐藏 view 挂后台 session。
     // 帧签名不变不更新 UI/不写盘；主题世代校验（gecko14）保留。
     private static final long PREVIEW_REALTIME_INTERVAL_MS = 1_000L;
     private static final long PREVIEW_SAVE_MIN_INTERVAL_MS = 15_000L;
@@ -278,8 +282,8 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             previewRealtimeTickCount++;
-            // gecko20: 全部已开账号每秒实时（当前 capturePixels，
-            // 后台 captureTab/隐藏 view），不再只刷点击的那个窗口。
+            // gecko22: 全部已开账号每秒实时（当前 capturePixels，
+            // 后台 captureTab，失败 DOM 预览/静态帧），不再只刷点击窗口。
             int liveAccounts = 0;
             if (store != null && geckoEngine != null) {
                 for (Account a : store.all()) {
@@ -321,8 +325,7 @@ public class MainActivity extends AppCompatActivity {
         btnRailLive.setBackground(ContextCompat.getDrawable(tc,
                 previewLiveEnabled ? R.drawable.bg_blue_btn : R.drawable.bg_rail_btn));
         btnRailLive.setImageTintList(ColorStateList.valueOf(previewLiveEnabled
-                ? 0xFFFFFFFF
-                : ContextCompat.getColor(tc, R.color.icon_primary)));
+                ? 0xFFFFFFFF : themeIconPrimary()));
         btnRailLive.setAlpha(previewLiveEnabled ? 1f : 0.55f);
         btnRailLive.setContentDescription(getString(previewLiveEnabled
                 ? R.string.cd_live_preview_on : R.string.cd_live_preview_off));
@@ -405,7 +408,8 @@ public class MainActivity extends AppCompatActivity {
               .append(":cache=").append(previewCache.containsKey(a.id) ? 1 : 0)
               .append("/gen=").append(previewCacheGen.get(a.id))
               .append("/views=").append(imgs != null ? imgs.size() : 0)
-              .append("/sig=").append(previewFrameSig.containsKey(a.id) ? 1 : 0);
+              .append("/sig=").append(previewFrameSig.containsKey(a.id) ? 1 : 0)
+              .append("/src=").append(previewSourceByAccount.getOrDefault(a.id, "-"));
         }
         return sb.append(']').toString();
     }
@@ -719,6 +723,7 @@ public class MainActivity extends AppCompatActivity {
         DiagLog.init(this);
         DiagLog.log("app", "onCreate diag build");
         store = new AccountsStore(this);
+        restorePersistedLoginState();
         darkTheme = store.isDarkTheme();
         previewThemeGen = store.getPreviewThemeGen();
         AppCompatDelegate.setDefaultNightMode(
@@ -1446,13 +1451,56 @@ public class MainActivity extends AppCompatActivity {
     /** 基于当前日夜模式缓存显式配置上下文，避免每次 renderAccounts 重复分配 Context/Resources */
     private Boolean cachedThemedDark;
 
+    /** gecko22 原生主题色唯一真源：直接按 darkTheme 取显式色值，
+     *  不依赖 Activity 当前 uiMode。切换主题时为保 session 不重建
+     *  Activity，旧资源配置可能仍是另一模式；左栏/卡片/占位/文字/
+     *  图标/抽屉关键 surface 全部走这里，切换同帧重刷。 */
+    private int themeColor(int light, int dark) {
+        return darkTheme ? dark : light;
+    }
+
+    private int themeBg() { return themeColor(0xFFF2F4F7, 0xFF0D0E11); }
+    private int themeChatBg() { return themeColor(0xFFFCFCFC, 0xFF121316); }
+    private int themeRailBg() { return themeColor(0xFFEFF1F5, 0xFF0F1114); }
+    private int themeDrawerBg() { return themeColor(0xFFF7F8FA, 0xFF121419); }
+    private int themeCardBg() { return themeColor(0xFFFFFFFF, 0xFF1D1F24); }
+    private int themeRowActive() { return themeColor(0xFFE3EEFF, 0xFF1B2740); }
+    private int themeTextPrimary() { return themeColor(0xFF17191E, 0xFFE9EBEE); }
+    private int themeTextMuted() { return themeColor(0xFF5F6672, 0xFF8A9099); }
+    private int themeTextDim() { return themeColor(0xFF8C93A0, 0xFF686E78); }
+    private int themeIconPrimary() { return themeColor(0xFF4A515C, 0xFFAEB4BD); }
+    private int themeBlue() { return themeColor(0xFF2F7CF6, 0xFF3D7FFF); }
+    private int themeLine() { return themeColor(0xFFDCE1E8, 0xFF23262D); }
+
+    private GradientDrawable themeCardDrawable(boolean active) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(active ? themeRowActive() : themeCardBg());
+        d.setCornerRadius(dp(14));
+        if (active) d.setStroke(Math.max(1, dp(1)), themeBlue());
+        return d;
+    }
+
     private Context themedContext() {
-        // gecko18: 缓存按 darkTheme 值校验，任何路径漏失效都不会
-        // 拿旧主题上下文解析颜色（半白半黑防线）。
+        // gecko22: 不从 AppCompatActivity 自身 createConfigurationContext。
+        // 主题切换不 setDefaultNightMode/不重建 Activity 后，Activity
+        // delegate 的旧 night mode 可能覆盖新 uiMode，表现为左栏整排
+        // 仍按旧模式解析（日间残留/夜间白栏）。改从 applicationContext
+        // 显式配置 uiMode，再套应用主题；缓存仍按 darkTheme 值校验。
         if (cachedThemedContext == null || cachedThemedDark == null
                 || cachedThemedDark != darkTheme) {
-            cachedThemedContext = createConfigurationContext(nightModeConfiguration());
+            Context configured = getApplicationContext()
+                    .createConfigurationContext(nightModeConfiguration());
+            cachedThemedContext = new ContextThemeWrapper(configured,
+                    R.style.Theme_MuseLauncher);
             cachedThemedDark = darkTheme;
+            DiagLog.log("[theme]", "context dark=" + darkTheme
+                    + " uiModeNight=" + ((cachedThemedContext.getResources()
+                    .getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES)
+                    + " rail=" + String.format("#%06X", themeRailBg() & 0xFFFFFF)
+                    + " card=" + String.format("#%06X", themeCardBg() & 0xFFFFFF)
+                    + " text=" + String.format("#%06X", themeTextPrimary() & 0xFFFFFF)
+                    + " source=application-config+explicit-palette");
         }
         return cachedThemedContext;
     }
@@ -2515,18 +2563,20 @@ public class MainActivity extends AppCompatActivity {
 
     private void applyThemeToNativeUi() {
         Context tc = themedContext();
-        int bg = ContextCompat.getColor(tc, R.color.bg);
-        int chatBg = ContextCompat.getColor(tc, R.color.chat_bg);
-        int railBg = ContextCompat.getColor(tc, R.color.rail_bg);
-        int drawerBg = ContextCompat.getColor(tc, R.color.drawer_bg);
-        int splashBg = ContextCompat.getColor(tc, R.color.splash_bg);
-        int textPrimary = ContextCompat.getColor(tc, R.color.text_primary);
-        int textMuted = ContextCompat.getColor(tc, R.color.text_muted);
-        int textDim = ContextCompat.getColor(tc, R.color.text_dim);
-        int iconPrimary = ContextCompat.getColor(tc, R.color.icon_primary);
-        int iconSearch = ContextCompat.getColor(tc, R.color.icon_search);
-        int blue = ContextCompat.getColor(tc, R.color.blue);
-        int fabText = ContextCompat.getColor(tc, R.color.fab_text);
+        // gecko22: 关键色走显式 palette（darkTheme 真源），drawable/次级色
+        // 走 application-config themedContext；两路同源，不再半白半黑。
+        int bg = themeBg();
+        int chatBg = themeChatBg();
+        int railBg = themeRailBg();
+        int drawerBg = themeDrawerBg();
+        int splashBg = themeColor(0xEBF7F8FA, 0xE6090A0C);
+        int textPrimary = themeTextPrimary();
+        int textMuted = themeTextMuted();
+        int textDim = themeTextDim();
+        int iconPrimary = themeIconPrimary();
+        int iconSearch = themeColor(0xFF8A919E, 0xFF6F7680);
+        int blue = themeBlue();
+        int fabText = textPrimary;
 
         Window window = getWindow();
         if (window != null) {
@@ -2543,7 +2593,19 @@ public class MainActivity extends AppCompatActivity {
         if (rootFrame != null) rootFrame.setBackgroundColor(bg);
         if (drawerLayout != null) drawerLayout.setBackgroundColor(bg);
         if (rail != null) rail.setBackgroundColor(railBg);
+        if (railTopIcons != null) railTopIcons.setBackgroundColor(railBg);
+        if (railBottomIcons != null) railBottomIcons.setBackgroundColor(railBg);
+        if (railAvatars != null) {
+            railAvatars.setBackgroundColor(railBg);
+            View railScroll = (View) railAvatars.getParent();
+            if (railScroll != null) railScroll.setBackgroundColor(railBg);
+        }
         if (drawerContent != null) drawerContent.setBackgroundColor(drawerBg);
+        if (accountList != null) accountList.setBackgroundColor(drawerBg);
+        if (accountListWrap != null) accountListWrap.setBackgroundColor(drawerBg);
+        if (taskBoardPanel != null) taskBoardPanel.setBackgroundColor(drawerBg);
+        if (sharedSpacePanel != null) sharedSpacePanel.setBackgroundColor(drawerBg);
+        if (drawerTabBar != null) drawerTabBar.setBackgroundColor(drawerBg);
         if (mainContentArea != null) mainContentArea.setBackgroundColor(chatBg);
         if (webContainer != null) webContainer.setBackgroundColor(chatBg);
         if (emptyState != null) emptyState.setBackgroundColor(chatBg);
@@ -2722,13 +2784,20 @@ public class MainActivity extends AppCompatActivity {
         renderTaskBoard();
         renderSharedSpace(false);
         refreshUpdateCardUi();
+        int actualRail = rail != null && rail.getBackground() instanceof ColorDrawable
+                ? ((ColorDrawable) rail.getBackground()).getColor() : 0;
         DiagLog.log("[theme]", "apply source=store dark=" + darkTheme
                 + " systemNight=" + ((getResources().getConfiguration().uiMode
                         & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES)
                 + " rail=" + String.format("#%06X", railBg & 0xFFFFFF)
+                + " actualRail=" + String.format("#%06X", actualRail & 0xFFFFFF)
+                + " drawer=" + String.format("#%06X", drawerBg & 0xFFFFFF)
                 + " chat=" + String.format("#%06X", chatBg & 0xFFFFFF)
-                + " card=" + String.format("#%06X", ContextCompat.getColor(tc, R.color.card_bg) & 0xFFFFFF)
-                + " surfaces=rail,drawer,main,cards,icons,placeholder");
+                + " card=" + String.format("#%06X", themeCardBg() & 0xFFFFFF)
+                + " placeholder=" + String.format("#%06X", themeCardBg() & 0xFFFFFF)
+                + " text=" + String.format("#%06X", textPrimary & 0xFFFFFF)
+                + " icon=" + String.format("#%06X", iconPrimary & 0xFFFFFF)
+                + " surfaces=rail,railIcons,railScroll,drawer,drawerList,main,cards,icons,placeholder,badge");
         renderAccounts();
     }
 
@@ -6747,6 +6816,10 @@ public class MainActivity extends AppCompatActivity {
         previewCacheGen.remove(id);
         previewFrameSig.remove(id);
         previewLastSaveAtMs.remove(id);
+        previewSourceByAccount.remove(id);
+        previewBadges.remove(id);
+        loginQuotaEvidenceAtMs.remove(id);
+        loginFalseStreak.remove(id);
         try {
             java.io.File dir = new java.io.File(getCacheDir(), "previews");
             java.io.File[] files = dir.listFiles();
@@ -6774,19 +6847,65 @@ public class MainActivity extends AppCompatActivity {
     }
 
 
+    /** gecko22: 启动恢复登录结论。store 已持久化 logged+证据时间；
+     *  旧版只有额度数据时，额度本身即登录证据，补记证据时间并落盘。
+     *  恢复后仍由 cookie/DOM/额度探针复核，真登出靠证据过期+连续
+     *  false 防抖翻转，不会永久假阳性。 */
+    private void restorePersistedLoginState() {
+        if (store == null) return;
+        long now = System.currentTimeMillis();
+        boolean dirty = false;
+        for (Account acct : store.all()) {
+            boolean quotaData = acct.weeklyPercentUsed >= 0 || acct.topupBalance >= 0;
+            // evidence=-1 是已判定登出的哨兵，旧额度数据不得重启复活。
+            if (quotaData && !acct.logged && acct.loginEvidenceAtMs >= 0L) {
+                acct.logged = true;
+                dirty = true;
+            }
+            if (acct.logged && acct.loginEvidenceAtMs <= 0L && quotaData) {
+                acct.loginEvidenceAtMs = now;
+                dirty = true;
+            }
+            if (acct.loginEvidenceAtMs > 0L) {
+                long age = Math.max(0L, now - acct.loginEvidenceAtMs);
+                loginQuotaEvidenceAtMs.put(acct.id,
+                        SystemClock.uptimeMillis() - Math.min(age,
+                                LOGIN_QUOTA_EVIDENCE_TTL_MS + 1L));
+            }
+            DiagLog.log("[login]", "restore acct=" + acct.id
+                    + " logged=" + acct.logged + " quotaData=" + quotaData
+                    + " evidenceAgeMs=" + (acct.loginEvidenceAtMs > 0L
+                    ? Math.max(0L, now - acct.loginEvidenceAtMs) : -1L)
+                    + " weeklyUsed=" + acct.weeklyPercentUsed
+                    + " topup=" + acct.topupBalance);
+        }
+        if (dirty) store.save();
+    }
+
+    /** 登录强证据落盘：结论翻转立即存；证据时间最多每 5 分钟刷新一次，
+     *  避免额度探针每轮全量写账号列表。 */
+    private void persistLoginEvidence(Account acct, boolean force) {
+        if (acct == null || store == null) return;
+        long now = System.currentTimeMillis();
+        boolean evidenceStale = acct.loginEvidenceAtMs <= 0L
+                || now - acct.loginEvidenceAtMs >= 5L * 60L * 1000L;
+        if (force || evidenceStale) {
+            acct.loginEvidenceAtMs = now;
+            store.save();
+        }
+        loginQuotaEvidenceAtMs.put(acct.id, SystemClock.uptimeMillis());
+    }
+
     private void applyLogged(Account acct, boolean logged) {
         applyLogged(acct, logged, "unknown");
     }
 
     /**
-     * gecko20 login 状态保持+防抖。日志实证：每轮 cookie/dom 全失败，
-     * 只有 quota-evidence 设 logged=true，下一轮 DOM false 又翻回
-     * prev=false——额度有数据（周额 99%）却显示未登录。
-     * 规则：true 证据（cookie/dom/quota）立即生效并清计数；
-     * false 判定先看新鲜额度证据（30 分钟内额度 POST 成功）——
-     * 有则保持已登录不翻转；无额度证据时连续 3 轮 false 才翻转，
-     * 一次探测失败不抖动。真登出后额度探针不再成功，证据过期+
-     * 连续 false 最终会正确翻到未登录。
+     * gecko20/22 login 状态保持+防抖+持久化。true 证据（cookie/dom/
+     * quota）立即生效、记墙钟证据并落盘；false 先看 30 分钟内强证据
+     * （含重启恢复的证据时间）——有则保持已登录；无证据时连续 3 轮
+     * false 才翻转并清除证据落盘。旧版额度数据在启动恢复时补证据，
+     * 不再靠 evidenceAt=0 无限期保活。
      */
     private void applyLogged(Account acct, boolean logged, String source) {
         if (acct == null) return;
@@ -6795,33 +6914,35 @@ public class MainActivity extends AppCompatActivity {
             loginFalseStreak.put(acct.id, 0);
             if (!prev) {
                 acct.logged = true;
+                persistLoginEvidence(acct, true);
                 DiagLog.log("[login]", "acct=" + acct.id + " decision source=" + source
-                        + " prev=false next=true streak=0");
+                        + " prev=false next=true streak=0 persisted=true");
                 mainHandler.post(() -> {
                     if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
                         renderAccounts();
                     }
                 });
+            } else {
+                persistLoginEvidence(acct, false);
             }
             return;
         }
-        long evidenceAt = loginQuotaEvidenceAtMs.getOrDefault(acct.id, 0L);
-        long evidenceAge = evidenceAt > 0
-                ? SystemClock.uptimeMillis() - evidenceAt : -1L;
-        // gecko21: 已有额度数据本身即登录证据（重启后证据时间 map 为空，
-        // Muse2/3 有周额却占位未登录）。真登出后额度探针失败且数据过期
-        // 由连续 false 阈值兜底翻转。
-        boolean quotaFresh = (acct.weeklyPercentUsed >= 0 || acct.topupBalance >= 0)
-                && (evidenceAt == 0 || evidenceAge < LOGIN_QUOTA_EVIDENCE_TTL_MS);
-        if (quotaFresh) {
+        long nowWall = System.currentTimeMillis();
+        long evidenceAge = acct.loginEvidenceAtMs > 0L
+                ? Math.max(0L, nowWall - acct.loginEvidenceAtMs) : -1L;
+        boolean quotaData = acct.weeklyPercentUsed >= 0 || acct.topupBalance >= 0;
+        boolean freshEvidence = evidenceAge >= 0L
+                && evidenceAge < LOGIN_QUOTA_EVIDENCE_TTL_MS;
+        if (freshEvidence && (quotaData || prev)) {
             loginFalseStreak.put(acct.id, 0);
             DiagLog.log("[login]", "acct=" + acct.id + " decision source=" + source
-                    + " prev=" + prev + " next=true keep=quota-evidence"
+                    + " prev=" + prev + " next=true keep=fresh-evidence"
                     + " evidenceAgeMs=" + evidenceAge
                     + " weeklyUsed=" + acct.weeklyPercentUsed
                     + " topup=" + acct.topupBalance);
             if (!prev) {
                 acct.logged = true;
+                if (store != null) store.save();
                 mainHandler.post(() -> {
                     if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
                         renderAccounts();
@@ -6841,9 +6962,12 @@ public class MainActivity extends AppCompatActivity {
         }
         DiagLog.log("[login]", "acct=" + acct.id + " decision source=" + source
                 + " prev=" + prev + " next=false streak=" + streak
-                + " evidenceAgeMs=" + evidenceAge);
+                + " evidenceAgeMs=" + evidenceAge + " persisted=" + prev);
         if (prev) {
             acct.logged = false;
+            acct.loginEvidenceAtMs = -1L;
+            loginQuotaEvidenceAtMs.remove(acct.id);
+            if (store != null) store.save();
             mainHandler.post(() -> {
                 if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
                     renderAccounts();
@@ -6852,10 +6976,9 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** 额度 POST 成功 = 已登录强证据：记时间并立即置已登录。 */
+    /** 额度 POST 成功 = 已登录强证据：记时间、落盘并立即置已登录。 */
     private void noteQuotaLoginEvidence(Account acct, String source) {
         if (acct == null) return;
-        loginQuotaEvidenceAtMs.put(acct.id, SystemClock.uptimeMillis());
         DiagLog.log("[login]", "acct=" + acct.id + " via=quota-evidence source="
                 + source + " logged=true weeklyUsed=" + acct.weeklyPercentUsed
                 + " topup=" + acct.topupBalance + " prev=" + acct.logged);
@@ -6999,8 +7122,14 @@ public class MainActivity extends AppCompatActivity {
                 // 只认 muse.ai 的登录会话 cookie hatch_sess。
                 String cookies = cm != null ? cm.getCookie("https://muse.ai/") : null;
                 boolean logged = cookies != null && cookies.contains(AUTH_COOKIE_MARKER);
-                if (logged != a.logged) {
-                    a.logged = logged;
+                if (logged) {
+                    if (!a.logged) probeChanged = true;
+                    a.logged = true;
+                    persistLoginEvidence(a, probeChanged);
+                } else if (a.logged) {
+                    // WebView cookie 是直接证据，但仍走统一防抖/证据过期，
+                    // 避免单轮读空翻转并把持久化结论清掉。
+                    applyLogged(a, false, "webview-cookie");
                     probeChanged = true;
                 }
             } catch (Exception ignored) {
@@ -7019,10 +7148,17 @@ public class MainActivity extends AppCompatActivity {
     private void renderAccounts() {
         if (railAvatars == null || accountList == null) return;
         Context tc = themedContext();
+        // 每次重渲染都同帧刷容器色，避免配置变化/主题切换后旧 XML 色残留。
+        if (rail != null) rail.setBackgroundColor(themeRailBg());
+        railAvatars.setBackgroundColor(themeRailBg());
+        View railScroll = (View) railAvatars.getParent();
+        if (railScroll != null) railScroll.setBackgroundColor(themeRailBg());
+        accountList.setBackgroundColor(themeDrawerBg());
         railAvatars.removeAllViews();
         accountList.removeAllViews();
         previewViews.clear();
         previewPlaceholders.clear();
+        previewBadges.clear();
         String q = query();
         int[] shownRef = new int[]{0};
         Set<Long> pooledIds = renderMergedPoolsInSidebar(tc, q, shownRef);
@@ -7394,6 +7530,36 @@ public class MainActivity extends AppCompatActivity {
         splash.setVisibility(View.GONE);
     }
 
+    /** 预览来源角标：真截图不显示；DOM/静态明确标注，不假装截图实时。 */
+    private void stylePreviewBadge(TextView badge, String source) {
+        if (badge == null) return;
+        String text = null;
+        if ("dom-fallback".equals(source)) text = "DOM 预览 · 非截图";
+        else if ("static".equals(source)) text = "静态帧 · 抓帧失败";
+        if (text == null) {
+            badge.setVisibility(View.GONE);
+            return;
+        }
+        badge.setText(text);
+        badge.setTextColor(darkTheme ? 0xFFFFE1A8 : 0xFF8A5A00);
+        badge.setTextSize(10f);
+        badge.setTypeface(null, Typeface.BOLD);
+        badge.setPadding(dp(7), dp(3), dp(7), dp(3));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(darkTheme ? 0xE67C4A03 : 0xE6FFF1D6);
+        bg.setCornerRadius(dp(8));
+        badge.setBackground(bg);
+        badge.setVisibility(View.VISIBLE);
+    }
+
+    private void updatePreviewSourceBadge(long acct, String source) {
+        if (source != null) previewSourceByAccount.put(acct, source);
+        List<TextView> badges = previewBadges.get(acct);
+        if (badges != null) for (TextView badge : badges) {
+            stylePreviewBadge(badge, source);
+        }
+    }
+
     /** 默认态账号小窗卡：整宽预览（高宽比约 0.6）+ 状态行，点击切换。
      *  gecko7 小窗只在抽屉展开态，默认窄条是图标——用户反馈做错，
      *  gecko8 默认栏即小窗从上到下排列，超屏 ScrollView 上下滑。 */
@@ -7403,8 +7569,7 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(6), dp(6), dp(6), dp(6));
-        card.setBackground(ContextCompat.getDrawable(tc,
-                active ? R.drawable.bg_row_active : R.drawable.bg_card));
+        card.setBackground(themeCardDrawable(active));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.topMargin = dp(3);
@@ -7415,11 +7580,12 @@ public class MainActivity extends AppCompatActivity {
         TextView status = new TextView(this);
         String st = getString(a.logged ? R.string.status_logged : R.string.status_not_logged);
         SpannableString ss = new SpannableString("\u25CF  " + a.name + " · " + st);
-        ss.setSpan(new ForegroundColorSpan(ContextCompat.getColor(tc,
-                a.logged ? R.color.green : R.color.dot_off)), 0, 1,
+        ss.setSpan(new ForegroundColorSpan(a.logged
+                ? themeColor(0xFF28B44D, 0xFF34C759)
+                : themeColor(0xFFB8BFC9, 0xFF4A4F57)), 0, 1,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         status.setText(ss);
-        status.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        status.setTextColor(themeTextPrimary());
         status.setTextSize(11f);
         status.setMaxLines(1);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -7432,7 +7598,7 @@ public class MainActivity extends AppCompatActivity {
         if (qs.weeklyKnown || !qs.extraQuotaB.isEmpty()) {
             TextView quota = new TextView(this);
             quota.setText(qs.weeklyLabel + (qs.tokenLabel.isEmpty() ? "" : " · " + qs.tokenLabel));
-            quota.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+            quota.setTextColor(themeTextMuted());
             quota.setTextSize(10f);
             quota.setMaxLines(1);
             quota.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -7468,15 +7634,22 @@ public class MainActivity extends AppCompatActivity {
             row.addView(bar, blp);
         }
         FrameLayout wrap = new FrameLayout(this);
-        wrap.setBackground(ContextCompat.getDrawable(tc,
-                active ? R.drawable.bg_rail_active : R.drawable.bg_rail_btn));
+        GradientDrawable wrapBg = new GradientDrawable();
+        wrapBg.setColor(active ? themeRowActive() : Color.TRANSPARENT);
+        wrapBg.setCornerRadius(dp(14));
+        if (active) wrapBg.setStroke(Math.max(1, dp(2)), themeBlue());
+        wrap.setBackground(wrapBg);
         row.addView(wrap, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
         View tile = makeTile(tc, a, dp(36), 19f);
         if (!active) tile.setAlpha(darkTheme ? 0.68f : 0.82f);
         wrap.addView(tile, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
         View dot = new View(this);
-        dot.setBackground(ContextCompat.getDrawable(tc,
-                a.logged ? R.drawable.bg_dot_on : R.drawable.bg_dot_off));
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(a.logged ? themeColor(0xFF28B44D, 0xFF34C759)
+                : themeColor(0xFFB8BFC9, 0xFF4A4F57));
+        dotBg.setStroke(Math.max(1, dp(1)), themeRailBg());
+        dot.setBackground(dotBg);
         FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(dp(11), dp(11),
                 Gravity.BOTTOM | Gravity.END);
         dlp.rightMargin = dp(2);
@@ -7496,7 +7669,7 @@ public class MainActivity extends AppCompatActivity {
     private View makeAccountPreview(Context tc, Account a) {
         FrameLayout frame = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(ContextCompat.getColor(tc, R.color.card_bg));
+        bg.setColor(themeCardBg());
         bg.setCornerRadius(dp(10));
         frame.setBackground(bg);
         frame.setClipToOutline(true);
@@ -7512,7 +7685,8 @@ public class MainActivity extends AppCompatActivity {
         TextView placeholder = new TextView(this);
         boolean alive = geckoEngine != null && geckoEngine.hasSession(a.id);
         placeholder.setText(a.name + "\n" + getString(a.logged ? R.string.status_logged : R.string.status_not_logged));
-        placeholder.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+        placeholder.setTextColor(themeTextMuted());
+        placeholder.setBackgroundColor(themeCardBg());
         placeholder.setTextSize(13f);
         placeholder.setTypeface(null, Typeface.BOLD);
         placeholder.setGravity(Gravity.CENTER);
@@ -7529,8 +7703,19 @@ public class MainActivity extends AppCompatActivity {
             DiagLog.log("[preview]", "cache-miss acct=" + a.id + " alive=" + alive
                     + " themeGen=" + previewThemeGen);
         }
+        TextView badge = new TextView(this);
+        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
+        badgeLp.leftMargin = dp(6);
+        badgeLp.bottomMargin = dp(6);
+        frame.addView(badge, badgeLp);
+        String source = previewSourceByAccount.get(a.id);
+        if (source == null && bmp != null) source = "static";
+        stylePreviewBadge(badge, source);
         previewViews.computeIfAbsent(a.id, k -> new ArrayList<>()).add(img);
         previewPlaceholders.computeIfAbsent(a.id, k -> new ArrayList<>()).add(placeholder);
+        previewBadges.computeIfAbsent(a.id, k -> new ArrayList<>()).add(badge);
         return frame;
     }
 
@@ -7582,7 +7767,7 @@ public class MainActivity extends AppCompatActivity {
         return captureAccountPreview(store.getCurrentId(), reason, force);
     }
 
-    /** gecko20: 抓任意已开账号一帧并应用到其小窗（全账号实时）。 */
+    /** gecko22: 抓任意已开账号一帧并应用到其小窗（全账号实时安全版）。 */
     private boolean captureAccountPreview(final long acct, String reason, boolean force) {
         if (!USE_GECKO || geckoEngine == null || store == null) return false;
         if (acct < 0 || !geckoEngine.hasSession(acct)) {
@@ -7596,7 +7781,7 @@ public class MainActivity extends AppCompatActivity {
         long startedAt = previewCaptureStartedAtMap.getOrDefault(acct, 0L);
         long lastAt = previewLastCaptureAtMs.getOrDefault(acct, 0L);
         long seqNow = previewCaptureSeqMap.getOrDefault(acct, 0L);
-        // gecko19 看门狗：在途抓帧超 3.5s 未回调视为挂起，复位放行新抓帧，
+        // gecko19/22 看门狗：在途抓帧超 5s 未回调视为挂起，复位放行新抓帧，
         // 旧帧回来时按序号丢弃，不再让一次挂起杀死整个实时链路。
         if (inFlight && now - startedAt >= PREVIEW_CAPTURE_TIMEOUT_MS) {
             DiagLog.log("[realtime]", "capture timeout-reset acct=" + acct
@@ -7624,7 +7809,7 @@ public class MainActivity extends AppCompatActivity {
                 + " seq=" + seq + " live=" + previewLiveEnabled
                 + " previewMode=" + railPreviewMode + " themeGen=" + frameGen
                 + " accounts=" + previewAccountsState());
-        geckoEngine.captureAccountPreview(acct, bmp -> previewHandler.post(() -> {
+        geckoEngine.captureAccountPreview(acct, (bmp, source) -> previewHandler.post(() -> {
             if (seq != previewCaptureSeqMap.getOrDefault(acct, -1L)) {
                 DiagLog.log("[realtime]", "capture late-discard acct=" + acct
                         + " seq=" + seq + " currentSeq="
@@ -7633,9 +7818,11 @@ public class MainActivity extends AppCompatActivity {
             }
             previewCaptureInFlightMap.put(acct, false);
             DiagLog.log("[realtime]", "capture ok acct=" + acct + " seq=" + seq
+                    + " source=" + source
                     + " size=" + bmp.getWidth() + "x" + bmp.getHeight()
                     + " costMs=" + (SystemClock.uptimeMillis() - captureStartedAt)
-                    + " current=" + (store.getCurrentId() == acct));
+                    + " current=" + (store.getCurrentId() == acct)
+                    + " engineCurrent=" + geckoEngine.currentAccountId());
             // gecko14: 抓帧期间切了主题，这帧已不是当前主题画面，
             // 丢弃不显示不回写。gecko20 后台账号帧不因非当前丢弃。
             if (frameGen != previewThemeGen) {
@@ -7648,6 +7835,7 @@ public class MainActivity extends AppCompatActivity {
                 // 退后台持续抓帧时 capturePixels 可能回黑/透明空帧，
                 // 不得覆盖已有预览（仅后台实时帧做此防护）。
                 if (inBackground && "realtime".equals(reason)
+                        && "capturePixels".equals(source)
                         && isMostlyBlankFrame(bmp)) {
                     DiagLog.log("[preview]", "discard blank-frame acct=" + acct
                             + " reason=" + reason + " themeGen=" + frameGen);
@@ -7676,7 +7864,9 @@ public class MainActivity extends AppCompatActivity {
                     if (iv.isAttachedToWindow() && iv.getDrawable() != null) uiShowing = true;
                 }
                 if (!frameChanged && "realtime".equals(reason) && uiShowing) {
+                    updatePreviewSourceBadge(acct, source);
                     DiagLog.log("[realtime]", "ui skipped acct=" + acct
+                            + " source=" + source
                             + " reason=hash-unchanged uiShowing=true");
                     DiagLog.log("[preview]", "refresh unchanged acct=" + acct
                             + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS
@@ -7732,8 +7922,9 @@ public class MainActivity extends AppCompatActivity {
                 }
                 List<TextView> phs = previewPlaceholders.get(acct);
                 if (phs != null) for (TextView ph : phs) ph.setVisibility(View.GONE);
+                updatePreviewSourceBadge(acct, source);
                 DiagLog.log("[realtime]", "ui " + (attached > 0 ? "applied" : "skipped")
-                        + " acct=" + acct + " seq=" + seq
+                        + " acct=" + acct + " seq=" + seq + " source=" + source
                         + " views=" + applied + " attached=" + attached
                         + (attached > 0 ? "" : " reason=no-attached-preview-view")
                         + " previewMode=" + railPreviewMode
@@ -7755,8 +7946,11 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             previewCaptureInFlightMap.put(acct, false);
+            updatePreviewSourceBadge(acct, "static");
             DiagLog.log("[realtime]", "capture fail acct=" + acct + " seq=" + seq
-                    + " reason=" + reason + " fail=" + fail);
+                    + " reason=" + reason + " fail=" + fail
+                    + " fallback=static-badge current=" + store.getCurrentId()
+                    + " engineCurrent=" + geckoEngine.currentAccountId());
             DiagLog.log("[preview]", "capture-fail acct=" + acct + " reason=" + reason
                     + " fail=" + fail + " themeGen=" + frameGen);
         }));
@@ -7764,12 +7958,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private View makeDrawerRow(Context tc, Account a) {
-        int colorText = ContextCompat.getColor(tc, R.color.text_primary);
-        int colorMuted = ContextCompat.getColor(tc, R.color.text_muted);
-        int colorDim = ContextCompat.getColor(tc, R.color.text_dim);
-        int colorIcon = ContextCompat.getColor(tc, R.color.icon_gray);
-        int colorGreen = ContextCompat.getColor(tc, R.color.green);
-        int colorDotOff = ContextCompat.getColor(tc, R.color.dot_off);
+        int colorText = themeTextPrimary();
+        int colorMuted = themeTextMuted();
+        int colorDim = themeTextDim();
+        int colorIcon = themeColor(0xFF6B7280, 0xFF7D838C);
+        int colorGreen = themeColor(0xFF28B44D, 0xFF34C759);
+        int colorDotOff = themeColor(0xFFB8BFC9, 0xFF4A4F57);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -7782,7 +7976,7 @@ public class MainActivity extends AppCompatActivity {
 
         // 删除确认态
         if (confirmDelId == a.id) {
-            row.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row));
+            row.setBackground(themeCardDrawable(false));
             TextView msg = new TextView(this);
             msg.setText(getString(R.string.confirm_delete_fmt, a.name));
             msg.setTextColor(colorText);
@@ -7802,7 +7996,7 @@ public class MainActivity extends AppCompatActivity {
 
         // 重命名编辑态
         if (editId == a.id) {
-            row.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row));
+            row.setBackground(themeCardDrawable(false));
             row.addView(makeTile(tc, a, dp(40), 20f));
 
             EditText input = new EditText(this);
@@ -7847,9 +8041,8 @@ public class MainActivity extends AppCompatActivity {
         // 常规态：外层纵向卡片（上方为头像+标题+更多按钮，已登录账号在图标下方展示周额进度条与剩余词元）
         row.setOrientation(LinearLayout.VERTICAL);
         row.setGravity(Gravity.NO_GRAVITY);
-        row.setBackground(ContextCompat.getDrawable(tc,
-                (currentWebView != null && a.id == store.getCurrentId())
-                        ? R.drawable.bg_row_active : R.drawable.bg_row));
+        row.setBackground(themeCardDrawable(
+                currentWebView != null && a.id == store.getCurrentId()));
 
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -8204,7 +8397,7 @@ public class MainActivity extends AppCompatActivity {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(12), dp(10), dp(12), dp(10));
             row.setMinimumHeight(dp(40));
-            row.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row));
+            row.setBackground(themeCardDrawable(false));
 
             TextView tv = new TextView(tc);
             tv.setText(item.label);
