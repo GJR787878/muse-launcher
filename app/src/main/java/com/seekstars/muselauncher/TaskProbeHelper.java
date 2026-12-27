@@ -6,7 +6,7 @@ package com.seekstars.muselauncher;
  */
 public final class TaskProbeHelper {
 
-    public static final String SCRIPT_VERSION = "1.2-launcher";
+    public static final String SCRIPT_VERSION = "1.3-launcher";
 
     private TaskProbeHelper() {
     }
@@ -29,7 +29,7 @@ public final class TaskProbeHelper {
         sb.append("(function () {\n");
         sb.append("  'use strict';\n");
         sb.append("\n");
-        sb.append("  var VERSION = '1.2-launcher';\n");
+        sb.append("  var VERSION = '1.3-launcher';\n");
         sb.append("  if (window.__museTaskProbe && window.__museTaskProbe.version === VERSION) {\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -67,6 +67,10 @@ public final class TaskProbeHelper {
         sb.append("    return (s || '').replace(/\\s+/g, ' ').trim();\n");
         sb.append("  }\n");
         sb.append("\n");
+        sb.append("  function diagLog(msg) {\n");
+        sb.append("    try { if (window.__museDiagLog) window.__museDiagLog('briefing', '[briefing] ' + msg); } catch (e) {}\n");
+        sb.append("  }\n");
+        sb.append("\n");
         sb.append("  function emit(payload) {\n");
         sb.append("    if (!running || !payload || !payload.type) return;\n");
         sb.append("    var msg = {\n");
@@ -77,6 +81,7 @@ public final class TaskProbeHelper {
         sb.append("      summary: payload.summary || ''\n");
         sb.append("    };\n");
         sb.append("    var raw = JSON.stringify(msg);\n");
+        sb.append("    diagLog('probe-event type=' + msg.type + ' title=' + String(msg.title || '').slice(0, 48));\n");
         sb.append("    try {\n");
         sb.append("      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {\n");
         sb.append("        window.chrome.webview.postMessage(raw);\n");
@@ -447,6 +452,7 @@ public final class TaskProbeHelper {
         sb.append("  function start() {\n");
         sb.append("    if (running) return;\n");
         sb.append("    running = true;\n");
+        sb.append("    diagLog('probe start version=' + VERSION + ' url=' + location.pathname);\n");
         sb.append("    wrapNetworkOnce();\n");
         sb.append("    document.addEventListener('keydown', onKeyDown, true);\n");
         sb.append("    document.addEventListener('click', onClick, true);\n");
@@ -465,6 +471,7 @@ public final class TaskProbeHelper {
         sb.append("\n");
         sb.append("  function stop() {\n");
         sb.append("    if (!running) return;\n");
+        sb.append("    diagLog('probe stop');\n");
         sb.append("    running = false;\n");
         sb.append("    taskActive = false;\n");
         sb.append("    currentTitle = '';\n");
