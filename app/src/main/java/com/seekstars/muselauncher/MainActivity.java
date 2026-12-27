@@ -2634,6 +2634,9 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                DiagLog.logRequest(a.id, request.getMethod(),
+                        request.getUrl() != null ? request.getUrl().toString() : "",
+                        request.isForMainFrame(), request.isRedirect());
                 WebResourceResponse handoffResp = tryServeVirtualHandoffMedia(request);
                 if (handoffResp != null) return handoffResp;
                 return super.shouldInterceptRequest(view, request);
@@ -2719,6 +2722,10 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPermissionRequestCanceled(PermissionRequest request) {
+                DiagLog.log("permission", "canceled acct=" + a.id + " origin="
+                        + DiagLog.safeUrl(request.getOrigin() != null
+                                ? request.getOrigin().toString() : "")
+                        + " resources=" + java.util.Arrays.toString(request.getResources()));
                 runOnUiThread(() -> {
                     if (pendingPermissionRequest == request) {
                         pendingPermissionRequest = null;
@@ -2752,6 +2759,7 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onHideCustomView() {
+                DiagLog.log("custom-view", "hide acct=" + a.id);
                 exitCustomFullscreenVideo();
             }
 
@@ -2930,6 +2938,9 @@ public class MainActivity extends AppCompatActivity {
         child.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                DiagLog.logRequest(accountId, request.getMethod(),
+                        request.getUrl() != null ? request.getUrl().toString() : "",
+                        request.isForMainFrame(), request.isRedirect());
                 WebResourceResponse handoffResp = tryServeVirtualHandoffMedia(request);
                 if (handoffResp != null) return handoffResp;
                 return super.shouldInterceptRequest(view, request);
