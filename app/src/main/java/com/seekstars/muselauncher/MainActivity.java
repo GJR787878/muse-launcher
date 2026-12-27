@@ -7136,14 +7136,10 @@ public class MainActivity extends AppCompatActivity {
         topRow.addView(info);
         topRow.addView(makeIconBtn(tc, R.drawable.ic_more, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_more_actions), v -> showAccountRowMenu(v, a)));
-        // 小窗预览：侧栏整宽横向矩形约 16:10（274dp 抽屉内约 234x146dp），
-        // 状态文字行在小窗下方，一屏约 3 个，超出 ScrollView 上下滑。
-        row.addView(makeAccountPreview(tc, a), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(146)));
-        LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        topLp.topMargin = dp(8);
-        row.addView(topRow, topLp);
+        // gecko9 展开态恢复旧版列表：图标+名称+状态+额度条，不带小窗
+        // 预览（小窗只保留默认 172dp 栏）。
+        row.addView(topRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 有额度数据即显示，不被 logged 门控藏（真机：POST 200 数据
         // 已到，logged 误判 false 把额度条藏了）。
@@ -12530,11 +12526,7 @@ public class MainActivity extends AppCompatActivity {
         btnMore.setLayoutParams(moreLp);
         headerTop.addView(btnMore);
 
-        // 池卡片小窗：活动成员窗口整宽 16:10 预览，文字行在下方
-        LinearLayout.LayoutParams poolPreviewLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(146));
-        poolPreviewLp.bottomMargin = dp(8);
-        header.addView(makeAccountPreview(tc, activeMember), poolPreviewLp);
+        // gecko9 展开态池卡恢复旧版：图标+名称+状态+额度条，无小窗预览
         header.addView(headerTop, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
