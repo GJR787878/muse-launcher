@@ -1,0 +1,29 @@
+package com.seekstars.muselauncher;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+/** 诊断日志脱敏：邮箱、token/cookie 等键值、URL query 不得进入导出文件。 */
+public class DiagLogTest {
+
+    @Test
+    public void sanitizeRedactsSecretsAndEmail() {
+        String out = DiagLog.sanitize(
+                "user alice@example.com token=abc123 cookie: session=xyz Bearer tok.en-1");
+        assertFalse(out.contains("alice@example.com"));
+        assertFalse(out.contains("abc123"));
+        assertFalse(out.contains("session=xyz"));
+        assertFalse(out.contains("tok.en-1"));
+        assertTrue(out.contains("<email>"));
+    }
+
+    @Test
+    public void sanitizeStripsUrlQuery() {
+        String out = DiagLog.sanitize("GET https://muse.ai/space/abc?code=secret123#frag failed");
+        assertTrue(out.contains("https://muse.ai/space/abc"));
+        assertFalse(out.contains("secret123"));
+        assertFalse(out.contains("frag"));
+    }
+}
