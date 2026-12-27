@@ -306,6 +306,72 @@ public final class DiagLog {
         if (n % 100 == 0) log("console-noise", "suppressed_permissions_policy=" + n);
     }
 
+    // ---- shouldInterceptRequest 请求记录（diag3）----
+    // 跨站 iframe（cvm-frame）内的请求 JS hook 抓不到，native 拦截是唯一可见面。
+    // 只记 method+host+path（去 query），不记 header/body。重点域名（metaaivm/
+    // usercontent/cvm）每次都记（上限内），其余同 host+path 去重计数、每 50 次汇总。
+    // 本方法在 WebView 后台线程调用，只做内存计数+异步落盘判断，不阻塞请求。
+
+    private static final int REQ_INTERESTING_CAP = 1000;
+    private static final int REQ_DEDUP_MAP_CAP = 2000;
+    private static final java.util.Map<String, Integer> reqCounts =
+            new java.util.HashMap<>();
+    private static int reqInterestingLogged;
+    private static long reqTotal;
+
+    /** 云控相关域名：metaaivm / usercontent / cvm。 */
+    public static boolean isInterestingRequest(String host, String path) {
+        String h = host == null ? "" : host.toLowerCase(Locale.US);
+        String p = path == null ? "" : path.toLowerCase(Locale.US);
+        return h.contains("metaaivm") || h.contains("usercontent")
+                || h.contains("cvm") || p.contains("cvm");
+    }
+
+    static String requestKey(String method, String safeUrl) {
+        return (method == null ? "?" : method) + " " + safeUrl;
+    }
+
+    public static void logRequest(long acct, String method, String url,
+                                  boolean mainFrame, boolean redirect) {
+        try {
+            Uri u = url == null ? null : Uri.parse(url);
+            String scheme = u != null && u.getScheme() != null ? u.getScheme() : "";
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+                return; // data/blob/about 等不记，避免刷屏
+            }
+            String safe = safeUrl(url);
+            boolean interesting = isInterestingRequest(u.getHost(), u.getPath());
+            String key = requestKey(method, safe);
+            String line = null;
+            synchronized (reqCounts) {
+                reqTotal++;
+                int count = reqCounts.getOrDefault(key, 0) + 1;
+                if (reqCounts.size() > REQ_DEDUP_MAP_CAP && !reqCounts.containsKey(key)) {
+                    line = "dedup_map_full total=" + reqTotal + " clearing";
+                    reqCounts.clear();
+                }
+                reqCounts.put(key, count);
+                if (interesting) {
+                    if (reqInterestingLogged < REQ_INTERESTING_CAP) {
+                        reqInterestingLogged++;
+                        line = "acct=" + acct + " " + key + " main=" + mainFrame
+                                + " redirect=" + redirect + " seen=" + count + " *";
+                    } else if (count % 50 == 0) {
+                        line = "acct=" + acct + " " + key + " seen=" + count
+                                + " (interesting cap reached)";
+                    }
+                } else if (count == 1) {
+                    line = "acct=" + acct + " " + key + " main=" + mainFrame
+                            + " redirect=" + redirect;
+                } else if (count % 50 == 0) {
+                    line = "acct=" + acct + " " + key + " seen=" + count;
+                }
+            }
+            if (line != null) log("request", line);
+        } catch (Exception ignored) {
+        }
+    }
+
     /**
      * JS hook（diag2）：WebSocket / fetch / XHR / console 对象展开。
      * 回传走 console 前缀 __DIAG__（native onConsoleMessage 识别后以 diag-js 落盘），
@@ -423,6 +489,137 @@ public final class DiagLog {
             + "return origSend.apply(this,arguments);};"
             + "XHR.prototype.__diagWrapped=true;}"
             + "}catch(e){emit('hook','xhr-wrap-failed '+redact(e&&e.message||e));}"
+            // iframe 新增/src 变化（diag3）：云控画面在跨站 iframe 里，只记 host+path
+            + "try{var seenFrames={};"
+            + "function frameInfo(f,how){try{var src=f.getAttribute&&f.getAttribute('src')||f.src||'';"
+            + "var target=src?safe(src):'(no-src)';"
+            + "var key=how+' '+target;if(seenFrames[key])return;seenFrames[key]=1;"
+            + "var cross='?';try{cross=new URL(src,location.href).origin!==location.origin;}catch(e){}"
+            + "emit('iframe',how+' '+target+' cross_origin='+cross"
+            + "+' id='+(f.id||'')+' name='+(f.name||''));"
+            + "}catch(e){}}"
+            + "function scanFrames(root,how){try{"
+            + "if(root&&root.tagName==='IFRAME')frameInfo(root,how);"
+            + "if(root&&root.querySelectorAll){"
+            + "var list=root.querySelectorAll('iframe');"
+            + "for(var i=0;i<list.length&&i<30;i++)frameInfo(list[i],how);}"
+            + "}catch(e){}}"
+            + "scanFrames(document,'existing');"
+            + "if(typeof MutationObserver==='function'){"
+            + "var mo=new MutationObserver(function(muts){try{"
+            + "muts.forEach(function(m){"
+            + "if(m.type==='attributes'&&m.target&&m.target.tagName==='IFRAME')"
+            + "frameInfo(m.target,'src-change');"
+            + "if(m.addedNodes)for(var i=0;i<m.addedNodes.length;i++)"
+            + "scanFrames(m.addedNodes[i],'added');"
+            + "if(m.removedNodes)for(var j=0;j<m.removedNodes.length;j++){"
+            + "var rn=m.removedNodes[j];"
+            + "if(rn&&rn.tagName==='IFRAME')emit('iframe','removed '"
+            + "+safe(rn.getAttribute&&rn.getAttribute('src')||rn.src||''));}"
+            + "});}catch(e){}});"
+            + "var observe=function(){try{mo.observe(document.documentElement,"
+            + "{childList:true,subtree:true,attributes:true,attributeFilter:['src']});"
+            + "}catch(e){}};"
+            + "if(document.documentElement)observe();"
+            + "else document.addEventListener('DOMContentLoaded',observe);}"
+            + "}catch(e){emit('hook','iframe-observe-failed '+redact(e&&e.message||e));}"
+            // RTCPeerConnection（diag3）：状态变化 + candidate 类型（不记 IP）+ track/stats 摘要
+            + "try{var OrigPC=window.RTCPeerConnection||window.webkitRTCPeerConnection;"
+            + "if(typeof OrigPC==='function'&&!OrigPC.__diagWrapped){"
+            + "var pcSeq=0;"
+            + "function candInfo(c){try{var s=String(c&&c.candidate||'');"
+            + "var typ=/ typ (\\w+)/.exec(s);var parts=s.split(' ');"
+            + "return 'typ='+(typ?typ[1]:'unknown')"
+            + "+' proto='+String(parts[2]||(c&&c.protocol)||'unknown').toLowerCase();"
+            + "}catch(e){return 'typ=unknown';}}"
+            + "var WrappedPC=function(cfg){"
+            + "var pc=new OrigPC(cfg);var id=++pcSeq;var t0=Date.now();"
+            + "var iceServers='';try{iceServers=((cfg&&cfg.iceServers)||[])"
+            + ".map(function(s){return [].concat(s.urls||[]).map(function(u){"
+            + "return String(u).split('?')[0].replace(/:\\d+$/,'');}).join(',');})"
+            + ".join(' ');}catch(e){}"
+            + "emit('rtc','#'+id+' created ice_servers='+redact(iceServers));"
+            + "try{"
+            + "pc.addEventListener('iceconnectionstatechange',function(){"
+            + "emit('rtc','#'+id+' ice_state='+pc.iceConnectionState"
+            + "+' conn='+pc.connectionState+' elapsed_ms='+(Date.now()-t0));"
+            + "if(pc.iceConnectionState==='connected'"
+            + "||pc.iceConnectionState==='failed'"
+            + "||pc.iceConnectionState==='disconnected')statsSummary(pc,id);});"
+            + "pc.addEventListener('connectionstatechange',function(){"
+            + "emit('rtc','#'+id+' conn_state='+pc.connectionState"
+            + "+' ice='+pc.iceConnectionState+' elapsed_ms='+(Date.now()-t0));});"
+            + "pc.addEventListener('signalingstatechange',function(){"
+            + "emit('rtc','#'+id+' signaling='+pc.signalingState);});"
+            + "pc.addEventListener('icegatheringstatechange',function(){"
+            + "emit('rtc','#'+id+' gathering='+pc.iceGatheringState);});"
+            + "pc.addEventListener('icecandidate',function(ev){"
+            + "if(ev.candidate)emit('rtc','#'+id+' local_candidate '+candInfo(ev.candidate));"
+            + "else emit('rtc','#'+id+' local_candidate end');});"
+            + "pc.addEventListener('icecandidateerror',function(ev){"
+            + "emit('rtc','#'+id+' ice_error code='+(ev&&ev.errorCode)"
+            + "+' text='+redact(ev&&ev.errorText?String(ev.errorText).slice(0,200):''));});"
+            + "pc.addEventListener('track',function(ev){try{"
+            + "var tr=ev.track||{};"
+            + "emit('rtc','#'+id+' track kind='+(tr.kind||'?')"
+            + "+' muted='+tr.muted+' ready='+(tr.readyState||'?')"
+            + "+' streams='+((ev.streams||[]).length));"
+            + "tr.addEventListener&&tr.addEventListener('mute',function(){"
+            + "emit('rtc','#'+id+' track_mute kind='+(tr.kind||'?'));});"
+            + "tr.addEventListener&&tr.addEventListener('unmute',function(){"
+            + "emit('rtc','#'+id+' track_unmute kind='+(tr.kind||'?'));});"
+            + "tr.addEventListener&&tr.addEventListener('ended',function(){"
+            + "emit('rtc','#'+id+' track_ended kind='+(tr.kind||'?'));});"
+            + "}catch(e){}});"
+            + "pc.addEventListener('datachannel',function(ev){"
+            + "emit('rtc','#'+id+' datachannel label='"
+            + "+redact(ev&&ev.channel?String(ev.channel.label||'').slice(0,80):''));});"
+            + "var origAddIce=pc.addIceCandidate.bind(pc);"
+            + "pc.addIceCandidate=function(cand){"
+            + "var info=cand?candInfo(cand):'end';"
+            + "var p=origAddIce(cand);"
+            + "try{if(p&&p.then)p.then(function(){"
+            + "emit('rtc','#'+id+' remote_candidate_ok '+info);},function(err){"
+            + "emit('rtc','#'+id+' remote_candidate_FAILED '+info+' '"
+            + "+redact(err&&err.name?err.name+': '+(err.message||''):String(err)));});}"
+            + "catch(e){}return p;};"
+            + "['setLocalDescription','setRemoteDescription'].forEach(function(name){"
+            + "var orig=pc[name].bind(pc);"
+            + "pc[name]=function(desc){var type=desc&&desc.type||'?';"
+            + "var p=orig(desc);"
+            + "try{if(p&&p.then)p.then(function(){"
+            + "emit('rtc','#'+id+' '+name+' ok type='+type);},function(err){"
+            + "emit('rtc','#'+id+' '+name+' FAILED type='+type+' '"
+            + "+redact(err&&err.name?err.name+': '+(err.message||''):String(err)));});}"
+            + "catch(e){}return p;};});"
+            + "}catch(e){emit('rtc','#'+id+' hook-failed '+redact(e&&e.message||e));}"
+            + "return pc;};"
+            + "function statsSummary(pc,id){try{"
+            + "if(!pc.getStats)return;"
+            + "pc.getStats().then(function(report){try{"
+            + "var pairs=[],inbound=[];"
+            + "report.forEach(function(s){"
+            + "if(s.type==='candidate-pair'&&(s.nominated||s.state==='succeeded'))"
+            + "pairs.push('pair state='+s.state+' nominated='+!!s.nominated"
+            + "+' bytes_sent='+(s.bytesSent||0)+' bytes_recv='+(s.bytesReceived||0)"
+            + "+' rtt='+(s.currentRoundTripTime||''));"
+            + "if(s.type==='inbound-rtp')"
+            + "inbound.push('inbound kind='+(s.kind||s.mediaType||'?')"
+            + "+' bytes='+(s.bytesReceived||0)+' packets='+(s.packetsReceived||0)"
+            + "+' lost='+(s.packetsLost||0)"
+            + "+' frames_decoded='+(s.framesDecoded==null?'':s.framesDecoded)"
+            + "+' frames_dropped='+(s.framesDropped==null?'':s.framesDropped)"
+            + "+' size='+((s.frameWidth||'')+'x'+(s.frameHeight||'')));});"
+            + "emit('rtc','#'+id+' stats '+(pairs.join(' | ')||'no-pair')"
+            + "+' || '+(inbound.join(' | ')||'no-inbound'));}"
+            + "catch(e){}}).catch(function(e){"
+            + "emit('rtc','#'+id+' stats FAILED '+redact(e&&e.name||e));});"
+            + "}catch(e){}}"
+            + "WrappedPC.prototype=OrigPC.prototype;"
+            + "WrappedPC.__diagWrapped=true;"
+            + "window.RTCPeerConnection=WrappedPC;"
+            + "if(window.webkitRTCPeerConnection)window.webkitRTCPeerConnection=WrappedPC;}"
+            + "}catch(e){emit('hook','rtc-wrap-failed '+redact(e&&e.message||e));}"
             + "emit('hook','installed url='+safe(location.href));"
             + "return 'installed';}catch(e){return 'fatal:'+(e&&e.message||e);}})()";
 
