@@ -31,6 +31,10 @@ final class AccountJsonCodec {
                 if (a.weeklyResetAtMs > 0L) o.put("weeklyResetAtMs", a.weeklyResetAtMs);
                 if (a.topupBalance >= 0L) o.put("topupBalance", a.topupBalance);
                 if (a.topupLabel != null && !a.topupLabel.isEmpty()) o.put("topupLabel", a.topupLabel);
+                // 本机 store 持久化登录结论+证据时间；备份导出走 AccountBackup
+                // 的干净副本（logged=false/evidence=0），不会把登录态带出本机。
+                o.put("logged", a.logged);
+                if (a.loginEvidenceAtMs != 0L) o.put("loginEvidenceAtMs", a.loginEvidenceAtMs);
                 if (a.hibernated) o.put("hibernated", true);
                 arr.put(o);
             }
@@ -76,6 +80,8 @@ final class AccountJsonCodec {
                 a.weeklyResetAtMs = o.optLong("weeklyResetAtMs", 0L);
                 a.topupBalance = o.optLong("topupBalance", -1L);
                 a.topupLabel = o.optString("topupLabel", "");
+                a.logged = o.optBoolean("logged", false);
+                a.loginEvidenceAtMs = Math.max(-1L, o.optLong("loginEvidenceAtMs", 0L));
                 a.hibernated = o.optBoolean("hibernated", false);
                 out.add(a);
             } catch (Exception ignoredEntry) {
