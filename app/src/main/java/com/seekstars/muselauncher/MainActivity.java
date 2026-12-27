@@ -224,8 +224,8 @@ public class MainActivity extends AppCompatActivity {
     private GeckoEngine geckoEngine;
     // 账号小窗预览缓存：内存 + cacheDir/previews/<id>.jpg，抓帧只抓当前账号
     private final Map<Long, Bitmap> previewCache = new ConcurrentHashMap<>();
-    private final Map<Long, ImageView> previewViews = new ConcurrentHashMap<>();
-    private final Map<Long, TextView> previewPlaceholders = new ConcurrentHashMap<>();
+    private final Map<Long, List<ImageView>> previewViews = new ConcurrentHashMap<>();
+    private final Map<Long, List<TextView>> previewPlaceholders = new ConcurrentHashMap<>();
     private long lastPreviewCaptureAtMs;
     private boolean previewCaptureInFlight;
     private final Handler previewHandler = new Handler(Looper.getMainLooper());
@@ -829,6 +829,7 @@ public class MainActivity extends AppCompatActivity {
                     DiagLog.log("[preview]", "refresh periodic start intervalMs=15000 cached="
                             + previewCache.size());
                 }
+                if (drawerView == drawerContent) ensureTaskProbes("drawer-open");
                 if (drawerView == drawerContent && taskBoardEnabled && showingTaskTab && taskListDirty) {
                     renderTaskBoard(true);
                 }
@@ -6310,6 +6311,85 @@ public class MainActivity extends AppCompatActivity {
         else updateBackToMuseButton();
     }
 
+
+    private void applyLogged(Account acct, boolean logged) {
+        if (logged == acct.logged) return;
+        acct.logged = logged;
+        mainHandler.post(() -> {
+            if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
+                renderAccounts();
+            }
+        });
+    }
+
+    /** 登录 DOM 兜底探测：在该账号 session 隔离世界读页面信号。
+     *  已登录：有输入框/导航且无登录按钮；未登录：登录路径或登录按钮。 */
+    private void probeLoggedDom(Account acct) {
+        if (geckoEngine == null || !geckoEngine.hasSession(acct.id)) {
+            DiagLog.log("[login]", "acct=" + acct.id + " via=dom skipped=no-session"
+                    + " prev=" + acct.logged);
+            applyLogged(acct, false);
+            return;
+        }
+        String script = "(function(){try{"
+                + "var t=(document.body&&document.body.innerText||'').slice(0,4000);"
+                + "var composer=!!document.querySelector('textarea,[contenteditable=\"true\"],[role=\"textbox\"]');"
+                + "var nav=!!document.querySelector('nav,[role=\"navigation\"],aside');"
+                + "var loginBtn=false;var bs=document.querySelectorAll('button,a');"
+                + "for(var i=0;i<bs.length;i++){var x=(bs[i].textContent||'').trim();"
+                + "if(/^(登录|登陆|log in|sign in)$/i.test(x)){loginBtn=true;break;}}"
+                + "return JSON.stringify({path:location.pathname,composer:composer,nav:nav,"
+                + "loginBtn:loginBtn,ready:document.readyState,"
+                + "title:(document.title||'').slice(0,40)});"
+                + "}catch(e){return JSON.stringify({err:String(e&&e.message||e)});}})()";
+        geckoEngine.eval(acct.id, script, value -> {
+            boolean logged = false;
+            String detail = String.valueOf(value);
+            try {
+                String json = value != null ? value.trim() : "";
+                if (json.startsWith("\"") && json.endsWith("\"") && json.length() > 1) {
+                    json = new org.json.JSONTokener(json).nextValue().toString();
+                }
+                org.json.JSONObject o = new org.json.JSONObject(json);
+                String path = o.optString("path", "");
+                boolean composer = o.optBoolean("composer");
+                boolean nav = o.optBoolean("nav");
+                boolean loginBtn = o.optBoolean("loginBtn");
+                boolean loginPath = path.contains("login") || path.contains("signin")
+                        || path.contains("auth");
+                logged = !loginPath && !loginBtn && (composer || nav);
+                detail = "path=" + path + " composer=" + composer + " nav=" + nav
+                        + " loginBtn=" + loginBtn;
+            } catch (Exception e) {
+                detail = "parse-fail " + detail.substring(0, Math.min(120, detail.length()));
+                // 探测失败不翻转已有结论，避免误报未登录
+                DiagLog.log("[login]", "acct=" + acct.id + " via=dom " + detail
+                        + " keep prev=" + acct.logged);
+                return;
+            }
+            DiagLog.log("[login]", "acct=" + acct.id + " via=dom " + detail
+                    + " logged=" + logged + " prev=" + acct.logged);
+            applyLogged(acct, logged);
+        });
+    }
+
+    /** 确保所有存活账号任务探针已启动（开关开时）。探针只在
+     *  pageFinished 启动过一次，SPA/重载后新文档探针不在 running，
+     *  切号/开抽屉时补发 start（隔离世界 start 幂等）。 */
+    private void ensureTaskProbes(String reason) {
+        DiagLog.log("[taskboard]", "stage=ensure reason=" + reason
+                + " enabled=" + taskBoardEnabled);
+        if (!taskBoardEnabled) return;
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            WebView wv = en.getValue();
+            if (wv == null) continue;
+            String url = wv.getUrl();
+            if (url == null || MuseUrlHelper.isMusePage(url)) {
+                wv.evaluateJavascript(TaskProbeHelper.buildStartScript(), null);
+            }
+        }
+    }
+
     private void refreshLogged(boolean force) {
         if (USE_GECKO && geckoEngine != null) {
             long nowMs = SystemClock.uptimeMillis();
@@ -6325,13 +6405,15 @@ public class MainActivity extends AppCompatActivity {
                 final Account acct = a;
                 geckoEngine.cookiesHeader(acct.id, START_URL, header -> {
                     boolean logged = header != null && header.contains(AUTH_COOKIE_MARKER);
-                    if (logged != acct.logged) {
-                        acct.logged = logged;
-                        mainHandler.post(() -> {
-                            if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
-                                renderAccounts();
-                            }
-                        });
+                    DiagLog.log("[login]", "acct=" + acct.id + " via=cookie logged=" + logged
+                            + " prev=" + acct.logged);
+                    if (logged) {
+                        applyLogged(acct, true);
+                    } else {
+                        // cookie API 对 GeckoView contextId 的 store 映射不可靠
+                        // （storeId 形态真机不符时查不到 hatch_sess），DOM 兜底：
+                        // 该 session 页面已登录元素信号判定。
+                        probeLoggedDom(acct);
                     }
                 });
             }
@@ -6761,54 +6843,59 @@ public class MainActivity extends AppCompatActivity {
         splash.setVisibility(View.GONE);
     }
 
+    /** 默认态账号小窗卡：整宽预览（高宽比约 0.6）+ 状态行，点击切换。
+     *  gecko7 小窗只在抽屉展开态，默认窄条是图标——用户反馈做错，
+     *  gecko8 默认栏即小窗从上到下排列，超屏 ScrollView 上下滑。 */
     private View makeRailAvatar(Context tc, Account a) {
         boolean active = currentWebView != null && a.id == store.getCurrentId();
-
-        FrameLayout row = new FrameLayout(this);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        rlp.topMargin = dp(2);
-        rlp.bottomMargin = dp(2);
-        row.setLayoutParams(rlp);
-
-        // 左侧边缘高对比选中指示条（类似 Discord / Slack，收缩态一眼辨认当前会话）
-        if (active) {
-            View bar = new View(this);
-            bar.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_indicator));
-            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
-                    Math.max(dp(4), Math.round(getResources().getDisplayMetrics().density * 3.5f)),
-                    dp(24),
-                    Gravity.START | Gravity.CENTER_VERTICAL);
-            row.addView(bar, blp);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(6), dp(6), dp(6), dp(6));
+        card.setBackground(ContextCompat.getDrawable(tc,
+                active ? R.drawable.bg_row_active : R.drawable.bg_row));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = dp(3);
+        clp.bottomMargin = dp(3);
+        card.setLayoutParams(clp);
+        // 栏宽 172 - 列表 padding 16 - 卡 padding 12 = 144，高度 144*0.6≈86
+        card.addView(makeAccountPreview(tc, a), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(86)));
+        TextView status = new TextView(this);
+        String st = getString(a.logged ? R.string.status_logged : R.string.status_not_logged);
+        SpannableString ss = new SpannableString("\u25CF  " + a.name + " · " + st);
+        ss.setSpan(new ForegroundColorSpan(ContextCompat.getColor(tc,
+                a.logged ? R.color.green : R.color.dot_off)), 0, 1,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        status.setText(ss);
+        status.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        status.setTextSize(11f);
+        status.setMaxLines(1);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = dp(5);
+        card.addView(status, slp);
+        AccountProfileSyncHelper.DrawerQuotaState qs = resolveDrawerQuotaState(
+                a, null, System.currentTimeMillis());
+        if (qs.weeklyKnown || !qs.extraQuotaB.isEmpty()) {
+            TextView quota = new TextView(this);
+            quota.setText(qs.weeklyLabel + (qs.tokenLabel.isEmpty() ? "" : " · " + qs.tokenLabel));
+            quota.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+            quota.setTextSize(10f);
+            quota.setMaxLines(1);
+            quota.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            qlp.topMargin = dp(2);
+            card.addView(quota, qlp);
         }
-
-        // 外框 44dp + 内头像 36dp，留出完整 2dp 蓝环 + 2dp 呼吸间距，不再被头像本体遮挡
-        FrameLayout wrap = new FrameLayout(this);
-        wrap.setBackground(ContextCompat.getDrawable(tc,
-                active ? R.drawable.bg_rail_active : R.drawable.bg_rail_btn));
-        row.addView(wrap, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
-
-        View tile = makeTile(tc, a, dp(36), 19f);
-        if (!active) {
-            tile.setAlpha(darkTheme ? 0.68f : 0.82f);
-        }
-        wrap.addView(tile, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
-
-        View dot = new View(this);
-        dot.setBackground(ContextCompat.getDrawable(tc,
-                a.logged ? R.drawable.bg_dot_on : R.drawable.bg_dot_off));
-        FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(dp(11), dp(11),
-                Gravity.BOTTOM | Gravity.END);
-        dlp.rightMargin = dp(2);
-        dlp.bottomMargin = dp(2);
-        wrap.addView(dot, dlp);
-
-        row.setOnClickListener(v -> switchTo(a.id, true));
-        row.setOnLongClickListener(v -> {
+        card.setOnClickListener(v -> switchTo(a.id, true));
+        card.setOnLongClickListener(v -> {
             showAccountRowMenu(v, a);
             return true;
         });
-        return row;
+        return card;
     }
 
     /** 账号小窗预览：整宽 16:10，缓存图 centerCrop，未打开/无缓存占位。 */
@@ -6830,7 +6917,7 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         TextView placeholder = new TextView(this);
         boolean alive = geckoEngine != null && geckoEngine.hasSession(a.id);
-        placeholder.setText(alive ? a.name : a.name + "\n" + getString(R.string.status_not_logged));
+        placeholder.setText(a.name + "\n" + getString(a.logged ? R.string.status_logged : R.string.status_not_logged));
         placeholder.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
         placeholder.setTextSize(13f);
         placeholder.setTypeface(null, Typeface.BOLD);
@@ -6846,8 +6933,8 @@ public class MainActivity extends AppCompatActivity {
         } else {
             DiagLog.log("[preview]", "cache-miss acct=" + a.id + " alive=" + alive);
         }
-        previewViews.put(a.id, img);
-        previewPlaceholders.put(a.id, placeholder);
+        previewViews.computeIfAbsent(a.id, k -> new ArrayList<>()).add(img);
+        previewPlaceholders.computeIfAbsent(a.id, k -> new ArrayList<>()).add(placeholder);
         return frame;
     }
 
@@ -6907,10 +6994,10 @@ public class MainActivity extends AppCompatActivity {
                                 + e.getClass().getSimpleName());
                     }
                 }, "preview-save").start();
-                ImageView img = previewViews.get(acct);
-                if (img != null) img.setImageBitmap(scaled);
-                TextView ph = previewPlaceholders.get(acct);
-                if (ph != null) ph.setVisibility(View.GONE);
+                List<ImageView> imgs = previewViews.get(acct);
+                if (imgs != null) for (ImageView img : imgs) img.setImageBitmap(scaled);
+                List<TextView> phs = previewPlaceholders.get(acct);
+                if (phs != null) for (TextView ph : phs) ph.setVisibility(View.GONE);
                 DiagLog.log("[preview]", "cached acct=" + acct + " reason=" + reason
                         + " size=" + scaled.getWidth() + "x" + scaled.getHeight());
             } catch (Exception e) {
@@ -7058,9 +7145,11 @@ public class MainActivity extends AppCompatActivity {
         topLp.topMargin = dp(8);
         row.addView(topRow, topLp);
 
-        if (a.logged) {
-            AccountProfileSyncHelper.DrawerQuotaState qs = resolveDrawerQuotaState(
-                    a, null, System.currentTimeMillis());
+        // 有额度数据即显示，不被 logged 门控藏（真机：POST 200 数据
+        // 已到，logged 误判 false 把额度条藏了）。
+        AccountProfileSyncHelper.DrawerQuotaState qs = resolveDrawerQuotaState(
+                a, null, System.currentTimeMillis());
+        if (a.logged || qs.weeklyKnown || !qs.extraQuotaB.isEmpty()) {
             row.addView(buildDrawerQuotaBar(tc, qs, false));
         }
 
@@ -11948,14 +12037,20 @@ public class MainActivity extends AppCompatActivity {
         boolean changed = applyQuotaToAccount(accountId, snap.weeklyPercentUsed,
                 snap.weeklyResetAtMs, snap.topupBalance, snap.topupLabel);
         Account acct = store.findById(accountId);
-        // 额度条仅 a.logged 时渲染：logged=false 时数据到了也不显示，日志标注区分
+        // 额度 POST 成功本身是已登录证据：与 logged 判定打通，
+        // 修正 cookie/DOM 探测误判的未登录。
+        boolean quotaEvidence = snap.weeklyPercentUsed >= 0 || snap.topupBalance >= 0;
+        if (quotaEvidence && acct != null && !acct.logged) {
+            DiagLog.log("[login]", "acct=" + accountId + " via=quota-evidence logged=true");
+            acct.logged = true;
+            changed = true;
+        }
         DiagLog.log("[quota]", "stage=render acct=" + accountId + " mode=standalone"
                 + " pct=" + snap.weeklyPercentUsed + " topup=" + snap.topupBalance
                 + " changed=" + changed + " logged=" + (acct != null && acct.logged));
-        if (changed) {
-            renderAccounts();
-            refreshMergedPoolBar();
-        }
+        // changed=false 也渲染一次确保首次显示（数据可能早于 UI 就绪落库）
+        renderAccounts();
+        refreshMergedPoolBar();
     }
 
     private boolean applyQuotaToAccount(long accountId, int weeklyPercentUsed, long weeklyResetAtMs,
@@ -12229,47 +12324,34 @@ public class MainActivity extends AppCompatActivity {
             if (hubId > 0L) {
                 if (m.id == hubId) activeMember = m;
             } else {
-                if (m.id == curId) {
-                    activeMember = m;
-                    break;
-                }
+                if (m.id == curId) { activeMember = m; break; }
                 if (m.id == pool.activeAccountId) activeMember = m;
             }
         }
-
-        FrameLayout wrap = new FrameLayout(tc);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(46));
-        lp.topMargin = dp(2);
-        lp.bottomMargin = dp(2);
-        wrap.setLayoutParams(lp);
-
-        View tile = AvatarTile.createForPool(tc, dp(36), 17f, pool, activeMember);
-        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER);
-        tile.setLayoutParams(tlp);
-        wrap.addView(tile);
-
-        if (isActive) {
-            View bar = new View(tc);
-            bar.setBackground(makePillDrawable(ContextCompat.getColor(tc, R.color.blue), 2));
-            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(dp(3), dp(22), Gravity.START | Gravity.CENTER_VERTICAL);
-            wrap.addView(bar, blp);
-        }
-
-        TextView badge = new TextView(tc);
-        badge.setText("×" + members.size());
-        badge.setTextColor(0xFFFFFFFF);
-        badge.setTextSize(8.5f);
-        badge.setTypeface(null, Typeface.BOLD);
-        badge.setPadding(dp(4), 0, dp(4), 0);
-        badge.setBackground(makePillDrawable(ContextCompat.getColor(tc, R.color.blue), 7));
-        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(14), Gravity.BOTTOM | Gravity.END);
-        badgeLp.bottomMargin = dp(2);
-        badgeLp.rightMargin = dp(2);
-        wrap.addView(badge, badgeLp);
-
-        wrap.setOnClickListener(v -> activateMergedPool(pool.id));
-        wrap.setOnLongClickListener(v -> {
+        LinearLayout card = new LinearLayout(tc);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(6), dp(6), dp(6), dp(6));
+        card.setBackground(ContextCompat.getDrawable(tc,
+                isActive ? R.drawable.bg_row_active : R.drawable.bg_row));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = dp(3);
+        clp.bottomMargin = dp(3);
+        card.setLayoutParams(clp);
+        card.addView(makeAccountPreview(tc, activeMember), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(86)));
+        TextView status = new TextView(tc);
+        status.setText(pool.name + " \u00D7" + members.size() + " · " + activeMember.name);
+        status.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
+        status.setTextSize(11f);
+        status.setMaxLines(1);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = dp(5);
+        card.addView(status, slp);
+        card.setOnClickListener(v -> activateMergedPool(pool.id));
+        card.setOnLongClickListener(v -> {
             expandedPoolIds.add(pool.id);
             showingTaskTab = false;
             showingSharedTab = false;
@@ -12278,7 +12360,7 @@ public class MainActivity extends AppCompatActivity {
             drawerLayout.openDrawer(drawerContent);
             return true;
         });
-        return wrap;
+        return card;
     }
 
     private View makeDrawerPoolCard(Context tc, MergedPoolStore.MergedAccountPool pool, List<Account> members, boolean forceExpanded) {
@@ -12994,6 +13076,11 @@ public class MainActivity extends AppCompatActivity {
             boolean quotaChanged = applyQuotaToAccount(accountId, ev.weeklyPercentUsed,
                     ev.weeklyResetAtMs, ev.topupBalance, ev.topupLabel);
             Account quotaAcct = store != null ? store.findById(accountId) : null;
+            if ((ev.weeklyPercentUsed >= 0 || ev.topupBalance >= 0)
+                    && quotaAcct != null && !quotaAcct.logged) {
+                DiagLog.log("[login]", "acct=" + accountId + " via=quota-evidence(pool) logged=true");
+                quotaAcct.logged = true;
+            }
             DiagLog.log("[quota]", "stage=render acct=" + accountId + " mode=pool"
                     + " pct=" + ev.weeklyPercentUsed + " topup=" + ev.topupBalance
                     + " qs=" + (ev.weeklyQuotaStatus != null && !ev.weeklyQuotaStatus.isEmpty()
