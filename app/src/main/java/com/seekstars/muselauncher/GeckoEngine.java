@@ -142,6 +142,12 @@ public final class GeckoEngine {
     private final Map<Long, String> urls = new ConcurrentHashMap<>();
     private final Map<Long, String> titles = new ConcurrentHashMap<>();
     private final Map<GeckoSession, WebExtension.Port> contentPorts = new ConcurrentHashMap<>();
+    // gecko23 真窗口：session -> 左栏 GeckoView 挂载表。一个 session 只能挂
+    // 一个 display：showSession/close 前必须先从真窗口摘下，严防双挂抢
+    // display（gecko20 隐藏 view 轮换跳窗同源风险）。
+    private final Map<GeckoSession, GeckoView> trueWindowMounts = new ConcurrentHashMap<>();
+    private final Map<Long, Long> sessionCreatedAtMs = new ConcurrentHashMap<>();
+    private final Map<Long, Boolean> sessionActiveState = new ConcurrentHashMap<>();
     private WebExtension.Port backgroundPort;
     private long currentAccountId = -1L;
     private int maxAliveSessions;
@@ -286,6 +292,8 @@ public final class GeckoEngine {
         s.setPromptDelegate(promptDelegate);
         s.setPermissionDelegate(permissionDelegate);
         sessionAccount.put(s, accountId);
+        sessionCreatedAtMs.put(accountId, System.currentTimeMillis());
+        sessionActiveState.put(accountId, true);
         if (extension != null) {
             s.getWebExtensionController().setMessageDelegate(extension, messageDelegate, NATIVE_APP);
         }
@@ -314,6 +322,7 @@ public final class GeckoEngine {
         if (show) currentAccountId = accountId;
         if (existing != null) {
             existing.setActive(true);
+            sessionActiveState.put(accountId, true);
             if (show) {
                 List<GeckoSession> stack = popups.get(accountId);
                 showSession(stack != null && !stack.isEmpty()
@@ -349,7 +358,84 @@ public final class GeckoEngine {
         return true;
     }
 
+    /** gecko23: 把后台账号 session 挂到左栏真窗口 GeckoView 实时渲染。
+     *  当前账号拒绝（已在主区 display，双挂必抢）；有 popup 栈拒绝
+     *  （popup 是前台语义）。挂载不改 currentAccountId、不抢焦点。 */
+    public boolean mountTrueWindow(long accountId, @NonNull GeckoView v) {
+        GeckoSession s = sessions.get(accountId);
+        if (s == null || accountId == currentAccountId) return false;
+        List<GeckoSession> stack = popups.get(accountId);
+        if (stack != null && !stack.isEmpty()) return false;
+        if (v.getSession() == s) {
+            trueWindowMounts.put(s, v);
+            return true;
+        }
+        GeckoView prev = trueWindowMounts.get(s);
+        if (prev != null && prev != v) {
+            try { prev.releaseSession(); } catch (Exception ignored) {}
+            DiagLog.log("[truewindow]", "unmount acct=" + accountId
+                    + " reason=remount-other-view current=" + currentAccountId);
+        }
+        if (v.getSession() != null) {
+            try { v.releaseSession(); } catch (Exception ignored) {}
+        }
+        v.setFocusable(false);
+        v.setFocusableInTouchMode(false);
+        v.setSession(s);
+        s.setActive(true);
+        sessionActiveState.put(accountId, true);
+        trueWindowMounts.put(s, v);
+        DiagLog.log("[truewindow]", "mount acct=" + accountId
+                + " current=" + currentAccountId + " sessions=" + sessions.size()
+                + "/" + maxAliveSessions + " focusChanged=no loadUri=no");
+        return true;
+    }
+
+    /** gecko23: 从真窗口摘下 session（切主区/关实时/竖屏/删除前）。 */
+    public void unmountTrueWindow(long accountId, @Nullable GeckoView v, String reason) {
+        GeckoSession s = sessions.get(accountId);
+        GeckoView mounted = s != null ? trueWindowMounts.remove(s) : null;
+        boolean released = false;
+        if (mounted != null) {
+            try { mounted.releaseSession(); released = true; } catch (Exception ignored) {}
+        }
+        if (v != null && v != mounted && v.getSession() != null) {
+            try { v.releaseSession(); released = true; } catch (Exception ignored) {}
+        }
+        if (released) {
+            DiagLog.log("[truewindow]", "unmount acct=" + accountId
+                    + " reason=" + reason + " current=" + currentAccountId
+                    + " sessions=" + sessions.size() + "/" + maxAliveSessions);
+        }
+    }
+
+    public boolean isTrueWindowMounted(long accountId) {
+        GeckoSession s = sessions.get(accountId);
+        return s != null && trueWindowMounts.containsKey(s);
+    }
+
+    public long sessionCreatedAtMs(long accountId) {
+        Long t = sessionCreatedAtMs.get(accountId);
+        return t != null ? t : 0L;
+    }
+
+    public boolean isSessionActive(long accountId) {
+        return Boolean.TRUE.equals(sessionActiveState.get(accountId));
+    }
+
+    public int popupCount(long accountId) {
+        List<GeckoSession> stack = popups.get(accountId);
+        return stack != null ? stack.size() : 0;
+    }
+
     private void showSession(@NonNull GeckoSession s) {
+        // gecko23: session 若挂在左栏真窗口，先摘下再上主区，单 display 转移
+        GeckoView tw = trueWindowMounts.remove(s);
+        if (tw != null) {
+            try { tw.releaseSession(); } catch (Exception ignored) {}
+            DiagLog.log("[truewindow]", "unmount acct=" + accountOf(s)
+                    + " reason=switch-to-main current=" + currentAccountId);
+        }
         DiagLog.log("[switch]", "showSession acct=" + accountOf(s)
                 + " sameAsCurrent=" + (view.getSession() == s)
                 + " current=" + currentAccountId + " source=activate");
@@ -419,6 +505,14 @@ public final class GeckoEngine {
         }
         contentPorts.remove(main);
         sessionAccount.remove(main);
+        GeckoView tw = trueWindowMounts.remove(main);
+        if (tw != null) {
+            try { tw.releaseSession(); } catch (Exception ignored) {}
+            DiagLog.log("[truewindow]", "unmount acct=" + accountId
+                    + " reason=close-session current=" + currentAccountId);
+        }
+        sessionCreatedAtMs.remove(accountId);
+        sessionActiveState.remove(accountId);
         closeQuietly(main);
     }
 
@@ -1517,7 +1611,15 @@ public final class GeckoEngine {
         }
         GeckoSession s = sessions.get(accountId);
         if (s != null) {
+            // gecko23: 真窗口挂载中的 session 保持 active 实时渲染，
+            // 后台 onPause 的 setActive(false) 不得冻结左栏真窗口。
+            if (!active && isTrueWindowMounted(accountId)) {
+                DiagLog.log("[truewindow]", "keep-active acct=" + accountId
+                        + " reason=truewindow-mounted current=" + currentAccountId);
+                return;
+            }
             s.setActive(active);
+            sessionActiveState.put(accountId, active);
             DiagLog.log("[session]", "acct=" + accountId + " active=" + active
                     + " current=" + (accountId == currentAccountId)
                     + " sessions=" + sessions.size() + "/" + maxAliveSessions);
@@ -1546,6 +1648,7 @@ public final class GeckoEngine {
         int n = 0;
         for (Map.Entry<Long, GeckoSession> en : sessions.snapshot().entrySet()) {
             en.getValue().setActive(true);
+            sessionActiveState.put(en.getKey(), true);
             n++;
         }
         DiagLog.log("[keepalive]", "keepAliveAll reason=" + reason + " sessions=" + n
