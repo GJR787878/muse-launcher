@@ -29,6 +29,16 @@ public class DiagLogTest {
     }
 
     @Test
+    public void interestingRequestMatchesCloudControlHosts() {
+        assertTrue(DiagLog.isInterestingRequest("hatch.metaaivm.com", "/ws"));
+        assertTrue(DiagLog.isInterestingRequest("x.googleusercontent.com", "/a"));
+        assertTrue(DiagLog.isInterestingRequest("cvm-frame.example.com", "/"));
+        assertTrue(DiagLog.isInterestingRequest("muse.ai", "/cvm/frame"));
+        assertFalse(DiagLog.isInterestingRequest("muse.ai", "/chat"));
+        assertFalse(DiagLog.isInterestingRequest(null, null));
+    }
+
+    @Test
     public void sanitizeStripsUrlQuery() {
         String out = DiagLog.sanitize("GET https://muse.ai/space/abc?code=secret123#frag failed");
         assertTrue(out.contains("https://muse.ai/space/abc"));
