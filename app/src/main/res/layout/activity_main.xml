@@ -18,22 +18,23 @@
             android:layout_height="match_parent"
             android:orientation="horizontal">
 
-            <!-- 左侧账号小窗栏（默认态即小窗预览整宽排列，超屏上下滑） -->
+            <!-- 左侧账号栏：横屏大屏小窗预览，竖屏/窄屏旧版56dp图标栏 -->
             <LinearLayout
                 android:id="@+id/rail"
-                android:layout_width="212dp"
+                android:layout_width="56dp"
                 android:layout_height="match_parent"
                 android:background="@color/rail_bg"
                 android:orientation="vertical"
                 android:paddingTop="8dp"
                 android:paddingBottom="8dp">
 
-                <!-- 左上图标横排：展开/任务/共享 -->
+                <!-- 左上图标：小窗横排/旧栏竖排：展开/任务/共享 -->
                 <LinearLayout
+                    android:id="@+id/railTopIcons"
                     android:layout_width="match_parent"
-                    android:layout_height="48dp"
+                    android:layout_height="wrap_content"
                     android:gravity="center"
-                    android:orientation="horizontal">
+                    android:orientation="vertical">
 
                 <FrameLayout
                     android:layout_width="48dp"
@@ -136,12 +137,13 @@
                         android:paddingBottom="2dp" />
                 </ScrollView>
 
-                <!-- 左下图标横排：日夜/全屏/添加 -->
+                <!-- 左下图标：小窗横排/旧栏竖排：日夜/全屏/添加 -->
                 <LinearLayout
+                    android:id="@+id/railBottomIcons"
                     android:layout_width="match_parent"
-                    android:layout_height="48dp"
+                    android:layout_height="wrap_content"
                     android:gravity="center"
-                    android:orientation="horizontal">
+                    android:orientation="vertical">
 
                 <FrameLayout
                     android:layout_width="48dp"
