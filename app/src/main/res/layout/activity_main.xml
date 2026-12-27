@@ -804,6 +804,16 @@
                 </LinearLayout>
 
                 <ImageButton
+                    android:id="@+id/btnDrawerDiagExport"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_rail_btn"
+                    android:contentDescription="@string/cd_diag_export"
+                    android:src="@drawable/ic_download"
+                    app:tint="@color/icon_primary" />
+
+                <ImageButton
                     android:id="@+id/btnDrawerThemeToggle"
                     android:layout_width="34dp"
                     android:layout_height="34dp"
