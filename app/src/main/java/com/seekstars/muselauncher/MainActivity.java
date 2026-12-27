@@ -2962,7 +2962,7 @@ public class MainActivity extends AppCompatActivity {
         DiagLog.log("[fix]", "popup-child-webview acct=" + accountId
                 + " layer_type=" + child.getLayerType()
                 + " dom_storage=" + cs.getDomStorageEnabled()
-                + " media_gesture=" + cs.getMediaPlaybackRequiresUserGesture()
+                
                 + " mixed_content=" + cs.getMixedContentMode());
         transientPopups.add(child);
         if (webContainer != null) webContainer.addView(child);
