@@ -188,7 +188,10 @@ public class MainActivity extends AppCompatActivity {
     private DrawerLayout drawerLayout;
     private View drawerContent;
     private View rail;
-    private int railWidthDp = 212;
+    private LinearLayout railTopIcons;
+    private LinearLayout railBottomIcons;
+    private int railWidthDp = 56;
+    private boolean railPreviewMode;
     private View edgeSwipe;
     private View mainContentArea;
     private ImageButton btnRailExpand;
@@ -543,6 +546,8 @@ public class MainActivity extends AppCompatActivity {
         drawerLayout = findViewById(R.id.drawerLayout);
         drawerContent = findViewById(R.id.drawerContent);
         rail = findViewById(R.id.rail);
+        railTopIcons = findViewById(R.id.railTopIcons);
+        railBottomIcons = findViewById(R.id.railBottomIcons);
         applyRailWidth();
         edgeSwipe = findViewById(R.id.edgeSwipe);
         mainContentArea = findViewById(R.id.mainContentArea);
@@ -554,6 +559,7 @@ public class MainActivity extends AppCompatActivity {
         btnDrawerDiagExport = findViewById(R.id.btnDrawerDiagExport);
         btnCollapse = findViewById(R.id.btnCollapse);
         railAvatars = findViewById(R.id.railAvatars);
+        applyRailWidth();
         accountList = findViewById(R.id.accountList);
         accountList.setOnDragListener(this::onAccountListDrag);
         searchBox = findViewById(R.id.searchBox);
@@ -1242,28 +1248,59 @@ public class MainActivity extends AppCompatActivity {
         if (store != null && railAvatars != null && accountList != null) renderAccounts();
     }
 
-    /** gecko10 小窗栏加宽、右侧主区相应收窄：横屏/平板 204~220dp，
-     *  竖屏手机按屏宽 50%（172~200dp）避免主区被压太小。 */
+    /** gecko12：小窗只用于横屏且屏宽足够（>=600dp）的窗口；竖屏、手机窄屏
+     *  及窄分屏恢复旧版 56dp 图标账号栏，避免主区被小窗严重挤压。
+     *  模式切换只重排侧栏 View，不触碰 GeckoSession/保活/预览缓存。 */
     private void applyRailWidth() {
         if (rail == null) return;
-        int screenDp = getResources().getConfiguration().screenWidthDp;
+        Configuration cfg = getResources().getConfiguration();
+        int screenDp = cfg.screenWidthDp;
+        int screenHeightDp = cfg.screenHeightDp;
         if (screenDp <= 0) {
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
             screenDp = Math.round(dm.widthPixels / dm.density);
+            screenHeightDp = Math.round(dm.heightPixels / dm.density);
         }
+        boolean landscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
+                || (cfg.orientation == Configuration.ORIENTATION_UNDEFINED
+                && screenDp > screenHeightDp);
+        railPreviewMode = landscape && screenDp >= 600;
         int w;
-        if (screenDp >= 900) w = 220;
+        if (!railPreviewMode) w = 56;
+        else if (screenDp >= 900) w = 220;
         else if (screenDp >= 640) w = 212;
-        else if (screenDp >= 520) w = 204;
-        else w = Math.max(172, Math.min(200, Math.round(screenDp * 0.50f)));
+        else w = 204;
         railWidthDp = w;
         ViewGroup.LayoutParams lp = rail.getLayoutParams();
         if (lp != null && lp.width != dp(w)) {
             lp.width = dp(w);
             rail.setLayoutParams(lp);
         }
-        DiagLog.log("[layout]", "rail=" + w + "dp screen=" + screenDp
-                + "dp main~=" + Math.max(0, screenDp - w) + "dp previewH=" + previewHeightDp() + "dp");
+        applyRailIconLayout(railTopIcons);
+        applyRailIconLayout(railBottomIcons);
+        if (railAvatars != null) {
+            railAvatars.setGravity(railPreviewMode ? Gravity.NO_GRAVITY : Gravity.CENTER_HORIZONTAL);
+            railAvatars.setPadding(railPreviewMode ? dp(8) : 0, dp(2),
+                    railPreviewMode ? dp(8) : 0, dp(2));
+        }
+        DiagLog.log("[layout]", "mode=" + (railPreviewMode ? "preview" : "compact")
+                + " orientation=" + (landscape ? "landscape" : "portrait")
+                + " rail=" + w + "dp screen=" + screenDp + "x" + screenHeightDp
+                + "dp main~=" + Math.max(0, screenDp - w) + "dp previewH="
+                + (railPreviewMode ? previewHeightDp() : 0) + "dp threshold=landscape+600dp");
+    }
+
+    /** 小窗宽栏顶/底图标横排；56dp 旧栏恢复竖排，按钮与徽标逻辑不变。 */
+    private void applyRailIconLayout(LinearLayout icons) {
+        if (icons == null) return;
+        icons.setOrientation(railPreviewMode ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        icons.setGravity(Gravity.CENTER);
+        ViewGroup.LayoutParams lp = icons.getLayoutParams();
+        if (lp != null) {
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = railPreviewMode ? dp(48) : ViewGroup.LayoutParams.WRAP_CONTENT;
+            icons.setLayoutParams(lp);
+        }
     }
 
     /** 小窗预览高：(栏宽 - 列表 padding 16 - 卡 padding 12) * 0.6 */
@@ -6899,6 +6936,7 @@ public class MainActivity extends AppCompatActivity {
      *  gecko7 小窗只在抽屉展开态，默认窄条是图标——用户反馈做错，
      *  gecko8 默认栏即小窗从上到下排列，超屏 ScrollView 上下滑。 */
     private View makeRailAvatar(Context tc, Account a) {
+        if (!railPreviewMode) return makeCompactRailAvatar(tc, a);
         boolean active = currentWebView != null && a.id == store.getCurrentId();
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -6947,6 +6985,49 @@ public class MainActivity extends AppCompatActivity {
             return true;
         });
         return card;
+    }
+
+
+    /** 竖屏/窄屏旧版账号栏：56dp 窄栏内 44dp 图标框+36dp 头像+登录状态点。 */
+    private View makeCompactRailAvatar(Context tc, Account a) {
+        boolean active = currentWebView != null && a.id == store.getCurrentId();
+        FrameLayout row = new FrameLayout(this);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        rlp.topMargin = dp(2);
+        rlp.bottomMargin = dp(2);
+        row.setLayoutParams(rlp);
+        if (active) {
+            View bar = new View(this);
+            bar.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_indicator));
+            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                    Math.max(dp(4), Math.round(getResources().getDisplayMetrics().density * 3.5f)),
+                    dp(24), Gravity.START | Gravity.CENTER_VERTICAL);
+            row.addView(bar, blp);
+        }
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setBackground(ContextCompat.getDrawable(tc,
+                active ? R.drawable.bg_rail_active : R.drawable.bg_rail_btn));
+        row.addView(wrap, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
+        View tile = makeTile(tc, a, dp(36), 19f);
+        if (!active) tile.setAlpha(darkTheme ? 0.68f : 0.82f);
+        wrap.addView(tile, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        View dot = new View(this);
+        dot.setBackground(ContextCompat.getDrawable(tc,
+                a.logged ? R.drawable.bg_dot_on : R.drawable.bg_dot_off));
+        FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(dp(11), dp(11),
+                Gravity.BOTTOM | Gravity.END);
+        dlp.rightMargin = dp(2);
+        dlp.bottomMargin = dp(2);
+        wrap.addView(dot, dlp);
+        row.setContentDescription(a.name + " · " + getString(
+                a.logged ? R.string.status_logged : R.string.status_not_logged));
+        row.setOnClickListener(v -> switchTo(a.id, true));
+        row.setOnLongClickListener(v -> {
+            showAccountRowMenu(v, a);
+            return true;
+        });
+        return row;
     }
 
     /** 账号小窗预览：整宽 16:10，缓存图 centerCrop，未打开/无缓存占位。 */
@@ -12375,6 +12456,9 @@ public class MainActivity extends AppCompatActivity {
                 if (m.id == pool.activeAccountId) activeMember = m;
             }
         }
+        if (!railPreviewMode) {
+            return makeCompactRailPoolTile(tc, pool, members, activeMember, isActive);
+        }
         LinearLayout card = new LinearLayout(tc);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(6), dp(6), dp(6), dp(6));
@@ -12408,6 +12492,49 @@ public class MainActivity extends AppCompatActivity {
             return true;
         });
         return card;
+    }
+
+
+    /** 竖屏/窄屏旧版合并池栏：36dp 池头像+成员数徽标+选中指示条。 */
+    private View makeCompactRailPoolTile(Context tc, MergedPoolStore.MergedAccountPool pool,
+            List<Account> members, Account activeMember, boolean isActive) {
+        FrameLayout wrap = new FrameLayout(tc);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(46));
+        lp.topMargin = dp(2);
+        lp.bottomMargin = dp(2);
+        wrap.setLayoutParams(lp);
+        View tile = AvatarTile.createForPool(tc, dp(36), 17f, pool, activeMember);
+        wrap.addView(tile, new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        if (isActive) {
+            View bar = new View(tc);
+            bar.setBackground(makePillDrawable(ContextCompat.getColor(tc, R.color.blue), 2));
+            wrap.addView(bar, new FrameLayout.LayoutParams(
+                    dp(3), dp(22), Gravity.START | Gravity.CENTER_VERTICAL));
+        }
+        TextView badge = new TextView(tc);
+        badge.setText("×" + members.size());
+        badge.setTextColor(0xFFFFFFFF);
+        badge.setTextSize(8.5f);
+        badge.setTypeface(null, Typeface.BOLD);
+        badge.setPadding(dp(4), 0, dp(4), 0);
+        badge.setBackground(makePillDrawable(ContextCompat.getColor(tc, R.color.blue), 7));
+        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(14), Gravity.BOTTOM | Gravity.END);
+        badgeLp.bottomMargin = dp(2);
+        badgeLp.rightMargin = dp(2);
+        wrap.addView(badge, badgeLp);
+        wrap.setContentDescription(pool.name + " ×" + members.size());
+        wrap.setOnClickListener(v -> activateMergedPool(pool.id));
+        wrap.setOnLongClickListener(v -> {
+            expandedPoolIds.add(pool.id);
+            showingTaskTab = false;
+            showingSharedTab = false;
+            refreshTaskBoardVisibility();
+            renderAccounts();
+            drawerLayout.openDrawer(drawerContent);
+            return true;
+        });
+        return wrap;
     }
 
     private View makeDrawerPoolCard(Context tc, MergedPoolStore.MergedAccountPool pool, List<Account> members, boolean forceExpanded) {
