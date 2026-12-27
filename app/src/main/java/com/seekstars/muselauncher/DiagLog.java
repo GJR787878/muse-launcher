@@ -83,7 +83,8 @@ public final class DiagLog {
         try {
             Uri u = Uri.parse(url);
             String scheme = u.getScheme() == null ? "" : u.getScheme();
-            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)
+                    && !"ws".equalsIgnoreCase(scheme) && !"wss".equalsIgnoreCase(scheme)) {
                 return scheme + ":";
             }
             return scheme + "://" + u.getHost()
@@ -285,6 +286,145 @@ public final class DiagLog {
             + "Promise.all(jobs).then(function(){R.finishedAt=Date.now();"
             + "window.__diagProbe=JSON.stringify(R);});"
             + "return 'started';}catch(e){window.__diagProbe=JSON.stringify({fatal:String(e&&e.message||e)});return 'fatal';}})()";
+
+
+    /** Permissions-Policy 等刷屏警告：不落盘（native 侧过滤，JS hook 展开后同样适用）。 */
+    public static boolean isNoiseConsole(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(Locale.US);
+        return m.contains("permissions-policy")
+                || m.contains("permissions policy violation")
+                || m.contains("unrecognized feature:");
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong noiseSuppressed =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /** 刷屏警告计数：每抑制 100 条落一条汇总，其余静默。 */
+    public static void logNoiseSuppressed() {
+        long n = noiseSuppressed.incrementAndGet();
+        if (n % 100 == 0) log("console-noise", "suppressed_permissions_policy=" + n);
+    }
+
+    /**
+     * JS hook（diag2）：WebSocket / fetch / XHR / console 对象展开。
+     * 回传走 console 前缀 __DIAG__（native onConsoleMessage 识别后以 diag-js 落盘），
+     * 不新增 JavascriptInterface 暴露面。幂等：window.__diagHookInstalled 防重复注入；
+     * onPageStarted 与 onPageFinished 各注入一次，SPA 内导航后 hook 持续有效。
+     * 脱敏在 JS 侧先行：URL 只取 protocol+host+path（去 query/token），不记 body/header；
+     * console 对象安全 JSON 化（防循环、深度/长度截断、敏感键打码），native sanitize 再兜底。
+     * 网络事件限流：每页成功事件最多 300 条，超限后只记失败/4xx/5xx，避免日志被刷爆。
+     */
+    static final String HOOK_SCRIPT =
+            "(function(){try{"
+            + "if(window.__diagHookInstalled)return 'already';window.__diagHookInstalled=true;"
+            + "var budget={ok:300};"
+            + "function safe(u){try{var x=new URL(String(u),location.href);"
+            + "return x.protocol+'//'+x.host+x.pathname;}catch(e){return 'invalid-url';}}"
+            + "function emit(kind,msg){try{console.info('__DIAG__ '+kind+' '+msg);}catch(e){}}"
+            + "function redact(v){return String(v)"
+            + ".replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g,'<email>')"
+            + ".replace(/(token|cookie|authorization|password|passwd|secret|api[_-]?key|session)(\\s*[:=]\\s*|\\s+)\\S+/gi,'$1$2<redacted>')"
+            + ".replace(/bearer\\s+[A-Za-z0-9._~+\\/=\\-]+/gi,'Bearer <redacted>')"
+            + ".replace(/((?:https?|wss?):\\/\\/[^\\s\"'<>]+?)[?#][^\\s\"'<>]*/g,'$1');}"
+            // console 对象展开
+            + "function fmt(v,depth,seen){try{"
+            + "if(v===null)return 'null';if(v===undefined)return 'undefined';"
+            + "var t=typeof v;"
+            + "if(t==='string')return v.length>500?v.slice(0,500)+'…':v;"
+            + "if(t==='number'||t==='boolean'||t==='bigint')return String(v);"
+            + "if(t==='function')return '[function '+(v.name||'anon')+']';"
+            + "if(v instanceof Error)return v.name+': '+v.message;"
+            + "if(depth>=3)return Array.isArray(v)?'[array len='+v.length+']':'[object]';"
+            + "if(seen.indexOf(v)>=0)return '[circular]';seen.push(v);"
+            + "var out;"
+            + "if(Array.isArray(v)){out='['+v.slice(0,20).map(function(x){return fmt(x,depth+1,seen);}).join(',')"
+            + "+(v.length>20?',…len='+v.length:'')+']';}"
+            + "else{var ks=[];try{ks=Object.keys(v);}catch(e){}"
+            + "out='{'+ks.slice(0,30).map(function(k){"
+            + "if(/token|cookie|authorization|password|passwd|secret|api[_-]?key|session|email/i.test(k))"
+            + "return JSON.stringify(k)+':\"<redacted>\"';"
+            + "var val;try{val=v[k];}catch(e){val='[getter-err]';}"
+            + "return JSON.stringify(k)+':'+fmt(val,depth+1,seen);}).join(',')"
+            + "+(ks.length>30?',…keys='+ks.length:'')+'}';}"
+            + "seen.pop();"
+            + "return out.length>1500?out.slice(0,1500)+'…<truncated>':out;"
+            + "}catch(e){try{return String(v);}catch(x){return '[unprintable]';}}}"
+            + "['log','info','warn','error','debug'].forEach(function(level){try{"
+            + "var orig=console[level];if(typeof orig!=='function'||orig.__diagWrapped)return;"
+            + "var wrapped=function(){try{"
+            + "var a=[].slice.call(arguments);"
+            + "if(a.length===1&&typeof a[0]==='string'&&a[0].indexOf('__DIAG__ ')===0){"
+            + "return orig.apply(console,a);}"
+            + "var msg=a.map(function(x){return fmt(x,0,[]);}).join(' ');"
+            + "return orig.call(console,redact(msg));"
+            + "}catch(e){return orig.apply(console,arguments);}};"
+            + "wrapped.__diagWrapped=true;console[level]=wrapped;"
+            + "}catch(e){}});"
+            // WebSocket
+            + "try{var OrigWS=window.WebSocket;"
+            + "if(typeof OrigWS==='function'&&!OrigWS.__diagWrapped){"
+            + "var WrappedWS=function(url,protocols){"
+            + "var ws=(arguments.length>1)?new OrigWS(url,protocols):new OrigWS(url);"
+            + "var target=safe(url);var t0=Date.now();"
+            + "emit('ws','connect '+target);"
+            + "try{ws.addEventListener('open',function(){"
+            + "emit('ws','open '+target+' cost_ms='+(Date.now()-t0));});"
+            + "ws.addEventListener('error',function(){"
+            + "emit('ws','error '+target+' ready_state='+ws.readyState"
+            + "+' cost_ms='+(Date.now()-t0));});"
+            + "ws.addEventListener('close',function(ev){"
+            + "emit('ws','close '+target+' code='+(ev&&ev.code)"
+            + "+' clean='+(ev&&ev.wasClean)"
+            + "+' reason='+redact(ev&&ev.reason?String(ev.reason).slice(0,200):'')"
+            + "+' alive_ms='+(Date.now()-t0));});"
+            + "}catch(e){}"
+            + "return ws;};"
+            + "WrappedWS.prototype=OrigWS.prototype;"
+            + "WrappedWS.CONNECTING=OrigWS.CONNECTING;WrappedWS.OPEN=OrigWS.OPEN;"
+            + "WrappedWS.CLOSING=OrigWS.CLOSING;WrappedWS.CLOSED=OrigWS.CLOSED;"
+            + "WrappedWS.__diagWrapped=true;window.WebSocket=WrappedWS;}"
+            + "}catch(e){emit('hook','ws-wrap-failed '+redact(e&&e.message||e));}"
+            // fetch
+            + "try{if(typeof window.fetch==='function'&&!window.fetch.__diagWrapped){"
+            + "var origFetch=window.fetch;"
+            + "var wrappedFetch=function(input,init){"
+            + "var method='GET',url='';"
+            + "try{method=((init&&init.method)||(input&&input.method)||'GET').toUpperCase();"
+            + "url=typeof input==='string'?input:(input&&input.url)||'';}catch(e){}"
+            + "var target=safe(url);var t0=Date.now();"
+            + "var p=origFetch.apply(this,arguments);"
+            + "try{p.then(function(r){"
+            + "if(r.status>=400||budget.ok>0){if(r.status<400)budget.ok--;"
+            + "emit('fetch',method+' '+target+' status='+r.status"
+            + "+' type='+(r.type||'')+' cost_ms='+(Date.now()-t0));}"
+            + "},function(err){"
+            + "emit('fetch',method+' '+target+' FAILED '"
+            + "+redact(err&&err.name?err.name+': '+(err.message||''):String(err))"
+            + "+' cost_ms='+(Date.now()-t0));});}catch(e){}"
+            + "return p;};"
+            + "wrappedFetch.__diagWrapped=true;window.fetch=wrappedFetch;}"
+            + "}catch(e){emit('hook','fetch-wrap-failed '+redact(e&&e.message||e));}"
+            // XHR
+            + "try{var XHR=window.XMLHttpRequest;"
+            + "if(XHR&&XHR.prototype&&!XHR.prototype.__diagWrapped){"
+            + "var origOpen=XHR.prototype.open,origSend=XHR.prototype.send;"
+            + "XHR.prototype.open=function(method,url){try{"
+            + "this.__diagMethod=String(method||'GET').toUpperCase();"
+            + "this.__diagTarget=safe(url);}catch(e){}"
+            + "return origOpen.apply(this,arguments);};"
+            + "XHR.prototype.send=function(){var xhr=this;var t0=Date.now();"
+            + "try{xhr.addEventListener('loadend',function(){try{"
+            + "var st=xhr.status;"
+            + "if(st>=400||st===0||budget.ok>0){if(st>0&&st<400)budget.ok--;"
+            + "emit('xhr',(xhr.__diagMethod||'?')+' '+(xhr.__diagTarget||'?')"
+            + "+' status='+st+' cost_ms='+(Date.now()-t0));}"
+            + "}catch(e){}});}catch(e){}"
+            + "return origSend.apply(this,arguments);};"
+            + "XHR.prototype.__diagWrapped=true;}"
+            + "}catch(e){emit('hook','xhr-wrap-failed '+redact(e&&e.message||e));}"
+            + "emit('hook','installed url='+safe(location.href));"
+            + "return 'installed';}catch(e){return 'fatal:'+(e&&e.message||e);}})()";
 
     /**
      * 组装完整报告：快照 + JS 探针（当前 WebView，超时 6 秒）+ 事件日志全文。
