@@ -16,16 +16,16 @@ public class TaskBoardStoreTest {
     @Test
     public void lifecycleMigrationOrderingAndCleanupWork() {
         TaskBoardStore board = new TaskBoardStore();
-        assertFalse(board.hasRunningTask(1));
-        assertFalse(board.hasAnyRunningTask());
+        assertFalse(board.hasRunningTask(1, 0L));
+        assertFalse(board.hasAnyRunningTask(0L));
 
         // 1. 账号 1 从首页 "/" 发起任务，随后迁移到 "/chat/c100"
         assertTrue(board.reportEvent(1, "started", "https://muse.ai/", "帮我分析一下财报", "", 1_000L));
-        assertTrue(board.hasRunningTask(1));
-        assertTrue(board.hasAnyRunningTask());
+        assertTrue(board.hasRunningTask(1, 1_000L));
+        assertTrue(board.hasAnyRunningTask(1_000L));
         assertTrue(board.reportEvent(1, "progress", "https://muse.ai/chat/c100?ref=1#top", "", "正在检索…", 2_500L));
 
-        TaskBoardStore.Snapshot snap = board.snapshot();
+        TaskBoardStore.Snapshot snap = board.snapshot(2_500L);
         assertEquals(1, snap.totalCount());
         assertEquals("1:https://muse.ai/chat/c100", snap.tasks.get(0).key);
         assertEquals("帮我分析一下财报", snap.tasks.get(0).title);
@@ -37,11 +37,11 @@ public class TaskBoardStoreTest {
 
         // 3. 账号 1 完成（COMPLETED 排最后）
         assertTrue(board.reportEvent(1, "completed", "https://muse.ai/chat/c100", "", "已完成财务摘要", 4_000L));
-        assertFalse(board.hasRunningTask(1));
-        assertTrue(board.hasRunningTask(2));
-        assertTrue(board.hasAnyRunningTask());
+        assertFalse(board.hasRunningTask(1, 4_000L));
+        assertTrue(board.hasRunningTask(2, 4_000L));
+        assertTrue(board.hasAnyRunningTask(4_000L));
 
-        snap = board.snapshot();
+        snap = board.snapshot(4_000L);
         assertEquals(2, snap.totalCount());
         assertEquals(0, snap.runningCount);
         assertEquals(1, snap.needsReviewCount);
@@ -53,26 +53,52 @@ public class TaskBoardStoreTest {
 
         // 4. markEvicted 使 hasRunningTask 返回 false（避免一直标为未休眠）
         board.markEvicted(2);
-        assertFalse(board.hasRunningTask(2));
-        assertFalse(board.hasAnyRunningTask());
-        assertTrue(board.snapshot().tasks.get(0).evicted);
+        assertFalse(board.hasRunningTask(2, 4_000L));
+        assertFalse(board.hasAnyRunningTask(4_000L));
+        assertTrue(board.snapshot(4_000L).tasks.get(0).evicted);
 
         // 5. 单独移除与全部清除
         assertTrue(board.remove(snap.tasks.get(1).key));
-        assertEquals(1, board.snapshot().totalCount());
+        assertEquals(1, board.snapshot(4_000L).totalCount());
         assertEquals(1, board.clearAll());
-        assertEquals(0, board.snapshot().totalCount());
+        assertEquals(0, board.snapshot(4_000L).totalCount());
 
         // 6. 按账号清理 + MAX_TASKS 上限裁剪
         for (int i = 0; i < TaskBoardStore.MAX_TASKS + 6; i++) {
             board.reportEvent(10 + (i % 3), "started", "https://muse.ai/chat/t" + i, "任务 " + i, "", 10_000L + i);
             board.reportEvent(10 + (i % 3), "completed", "https://muse.ai/chat/t" + i, "", "完成", 10_500L + i);
         }
-        assertEquals(TaskBoardStore.MAX_TASKS, board.snapshot().totalCount());
+        assertEquals(TaskBoardStore.MAX_TASKS, board.snapshot(20_000L).totalCount());
         assertTrue(board.removeByAccount(10) > 0);
-        for (TaskBoardStore.TaskBrief t : board.snapshot().tasks) {
+        for (TaskBoardStore.TaskBrief t : board.snapshot(20_000L).tasks) {
             assertTrue(t.accountId != 10);
         }
+    }
+
+
+    @Test
+    public void expiry_completedTtlAndActiveStaleAndFilterReasons() {
+        TaskBoardStore board = new TaskBoardStore();
+        long t0 = 1_000_000L;
+        // 空闲账号的 progress/completed 无活跃任务 -> 丢弃带原因，不出现
+        assertEquals("progress-no-active",
+                board.reportEventDetailed(9, "progress", "https://muse.ai/chat/x", "", "", t0));
+        assertEquals("completed-no-active",
+                board.reportEventDetailed(9, "completed", "https://muse.ai/chat/x", "", "", t0));
+        assertEquals(0, board.snapshot(t0).totalCount());
+
+        // 完成保留 10 分钟内可见，过期清除
+        assertTrue(board.reportEvent(1, "started", "https://muse.ai/chat/a", "任务A", "", t0));
+        assertTrue(board.reportEvent(1, "completed", "https://muse.ai/chat/a", "", "done", t0 + 1_000L));
+        assertEquals(1, board.snapshot(t0 + TaskBoardStore.COMPLETED_TTL_MS).totalCount());
+        assertEquals(0, board.snapshot(t0 + 1_000L + TaskBoardStore.COMPLETED_TTL_MS + 1).totalCount());
+
+        // 运行中靠心跳续命；6 分钟无事件视为失联清除
+        assertTrue(board.reportEvent(2, "started", "https://muse.ai/chat/b", "任务B", "", t0));
+        assertTrue(board.reportEvent(2, "progress", "https://muse.ai/chat/b", "", "", t0 + 300_000L));
+        assertEquals(1, board.snapshot(t0 + 300_000L + TaskBoardStore.ACTIVE_STALE_MS).totalCount());
+        assertEquals(0, board.snapshot(t0 + 300_000L + TaskBoardStore.ACTIVE_STALE_MS + 1).totalCount());
+        assertFalse(board.hasRunningTask(2, t0 + 300_000L + TaskBoardStore.ACTIVE_STALE_MS + 1));
     }
 
     @Test
@@ -89,6 +115,7 @@ public class TaskBoardStoreTest {
         assertEquals("https://muse.ai/chat/abc", direct.url);
         assertEquals("", direct.title);
         assertEquals("需要点击始终允许", direct.summary);
+        assertEquals("idle-review", direct.source);
 
         TaskBoardStore.ParsedTaskEvent nested = TaskBoardStore.parseEventJson(
                 "\"{\\\"__museTask\\\":true,\\\"type\\\":\\\"started\\\",\\\"url\\\":\\\"https://muse.ai/\\\",\\\"title\\\":\\\"你好\\\"}\"");
