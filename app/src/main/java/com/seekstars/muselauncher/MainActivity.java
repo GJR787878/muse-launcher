@@ -2451,7 +2451,7 @@ public class MainActivity extends AppCompatActivity {
                 + " layer_type=" + wv.getLayerType()
                 + " hardware_accelerated=" + wv.isHardwareAccelerated()
                 + " dom_storage=" + s.getDomStorageEnabled()
-                + " media_gesture=" + s.getMediaPlaybackRequiresUserGesture()
+                
                 + " mixed_content=" + s.getMixedContentMode()
                 + " multiple_windows=" + s.getSupportMultipleWindows());
         wv.setWebViewClient(new WebViewClient() {
