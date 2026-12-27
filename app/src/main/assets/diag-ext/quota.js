@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.1-isolated';
+  var VERSION = '1.2-isolated';
   if (window.__museQuotaProbe && window.__museQuotaProbe.version === VERSION) return;
 
   var DEFAULT_SUB_ACT = '406cd44441421b58cea8309747129141947de9f499';
@@ -37,6 +37,14 @@
     try { return new URL(path, location.href).href; } catch (e) {}
     try { return location.origin + (path.charAt(0) === '/' ? path : '/' + path); } catch (e) {}
     return path;
+  }
+  function snippetOf(txt) {
+    // 响应前 200 字脱敏摘要：长 hex/token 串打码，只留结构判读
+    var s = String(txt || '').slice(0, 200)
+      .replace(/[0-9a-f]{24,}/gi, '<hex>')
+      .replace(/[A-Za-z0-9_\-]{32,}/g, '<tok>')
+      .replace(/\s+/g, ' ');
+    return '[' + s + ']';
   }
   function pathOf(url) {
     try { var u = new URL(url); return u.origin + u.pathname; } catch (e) { return String(url).split('?')[0]; }
@@ -162,7 +170,10 @@
     var has = !!txt && (txt.indexOf('"subscription"') !== -1 ||
       txt.indexOf('usageRowValueLabel') !== -1 || txt.indexOf('topupBalance') !== -1);
     if (!has) {
-      qlog('stage=parse via=' + via + ' no-subscription len=' + (txt ? txt.length : 0));
+      qlog('stage=parse via=' + via + ' no-subscription len=' + (txt ? txt.length : 0) +
+        ' hasUsage=' + (String(txt || '').indexOf('usage') !== -1) +
+        ' hasError=' + /error|unauthorized|forbidden/i.test(String(txt || '').slice(0, 500)) +
+        ' snippet=' + snippetOf(txt));
       return false;
     }
     var lines = txt.split('\n');
@@ -306,7 +317,7 @@
         var url = absUrl(paths[i]);
         qlog('stage=req POST path=' + pathOf(url) + ' act=' + actTag(actId) +
           ' mode=' + opts.mode + ' hidden=' + document.hidden);
-        var resp = await fetch(url, {
+        var init = {
           method: 'POST', credentials: 'include',
           headers: {
             'Accept': 'text/x-component',
@@ -314,11 +325,26 @@
             'Next-Action': actId
           },
           body: '[{"includeAgreement":false}]'
-        });
+        };
+        // 优先页面世界 fetch（Origin/cookie 与页面一致，Server Action
+        // 校验 Origin）；隔离世界 fetch 可能带扩展 origin 被拒。
+        var resp = null, viaFetch = 'content';
+        try {
+          var pw = window.wrappedJSObject;
+          if (pw && typeof pw.fetch === 'function' && typeof cloneInto === 'function') {
+            resp = await pw.fetch.call(pw, url, cloneInto(init, window));
+            viaFetch = 'page';
+          }
+        } catch (e) {
+          qlog('stage=resp page-fetch FAILED ' + (e && e.message) + ' fallback=content');
+          resp = null;
+        }
+        if (!resp) resp = await fetch(url, init);
         var txt = resp ? await resp.text() : '';
         qlog('stage=resp path=' + pathOf(url) + ' status=' + (resp ? resp.status : 0) +
-          ' len=' + (txt ? txt.length : 0) +
-          ' ct=' + ((resp && resp.headers && resp.headers.get('content-type')) || '-'));
+          ' len=' + (txt ? txt.length : 0) + ' viaFetch=' + viaFetch +
+          ' ct=' + ((resp && resp.headers && resp.headers.get('content-type')) || '-') +
+          ' snippet=' + snippetOf(txt));
         if (resp && resp.ok && parseRscText(opts, txt, actId, 'post')) return true;
       } catch (e) {
         qlog('stage=resp path=' + pathOf(url) + ' FAILED ' + (e && e.message));
