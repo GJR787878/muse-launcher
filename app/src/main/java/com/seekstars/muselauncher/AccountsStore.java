@@ -407,9 +407,10 @@ public class AccountsStore {
         setAutoApproveLevel(enabled ? AutoApproveHelper.LEVEL_FOREGROUND : AutoApproveHelper.LEVEL_OFF);
     }
 
-    /** 主任务面板是否开启（默认关闭，仅在全局设置主动开启后启用任务探针与面板入口） */
+    /** 主任务面板是否开启（gecko8 起默认开启：跨账号简报为核心功能，
+     *  默认关导致探针从不启动、面板永远无数据；用户仍可在全局设置关闭） */
     public synchronized boolean isTaskBoardEnabled() {
-        return prefs.getBoolean(KEY_TASK_BOARD_ENABLED, false);
+        return prefs.getBoolean(KEY_TASK_BOARD_ENABLED, true);
     }
 
     public synchronized void setTaskBoardEnabled(boolean enabled) {
