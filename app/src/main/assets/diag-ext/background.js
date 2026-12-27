@@ -202,6 +202,62 @@
     }, { urls: ["<all_urls>"] });
   } catch (e) { diag("request", "webRequest install FAILED " + e.message); }
 
+  // 任务流在途信号（gecko15）：等价原版页面 fetch/EventSource wrap。
+  // 统计每 tab 的 muse POST 在途数，开始/响应头/完成/失败时经
+  // tabs.sendMessage 下发 content 探针；流式响应 onCompleted 在流
+  // 结束时触发，等价原版 reader done。在途期间 10s 心跳刷新活动
+  // 时间，避免探针 STREAM_STALE 误清长流。只记 host+path 不记 body。
+  var netTabs = {};
+  var RE_NET_IGNORE = /\.(js|css|png|jpg|jpeg|webp|svg|woff2?|ico|map)(\?|$)|telemetry|analytics|beacon|metrics|heartbeat|favicon/i;
+  function netTrackable(details) {
+    if (!details || details.method !== "POST" || details.tabId < 0) return false;
+    if (RE_NET_IGNORE.test(details.url)) return false;
+    try {
+      var h = new URL(details.url).hostname.toLowerCase();
+      return h === "muse.ai" || h.endsWith(".muse.ai") ||
+             h === "meta.ai" || h.endsWith(".meta.ai");
+    } catch (e) { return false; }
+  }
+  function netSend(tabId) {
+    var st = netTabs[tabId];
+    var n = st ? Object.keys(st.ids).length : 0;
+    try {
+      var pr = browser.tabs.sendMessage(tabId,
+        { type: "task-net", inFlight: n, lastActivity: Date.now() },
+        { frameId: 0 });
+      if (pr && pr.catch) pr.catch(function () {});
+    } catch (e) {}
+  }
+  function netStart(details) {
+    if (!netTrackable(details)) return;
+    var st = netTabs[details.tabId] || (netTabs[details.tabId] = { ids: {}, timer: null });
+    st.ids[details.requestId] = 1;
+    if (!st.timer) st.timer = setInterval(function () { netSend(details.tabId); }, 10000);
+    diag("taskboard", "[taskboard] stage=net start tab=" + details.tabId +
+      " inFlight=" + Object.keys(st.ids).length + " " + safeUrl(details.url));
+    netSend(details.tabId);
+  }
+  function netEnd(details) {
+    var st = netTabs[details.tabId];
+    if (!st || !st.ids[details.requestId]) return;
+    delete st.ids[details.requestId];
+    if (!Object.keys(st.ids).length && st.timer) {
+      clearInterval(st.timer); st.timer = null;
+    }
+    diag("taskboard", "[taskboard] stage=net end tab=" + details.tabId +
+      " inFlight=" + Object.keys(st.ids).length + " " + safeUrl(details.url));
+    netSend(details.tabId);
+  }
+  try {
+    browser.webRequest.onBeforeRequest.addListener(netStart, { urls: ["<all_urls>"] });
+    browser.webRequest.onHeadersReceived.addListener(function (details) {
+      var st = netTabs[details.tabId];
+      if (st && st.ids[details.requestId]) netSend(details.tabId);
+    }, { urls: ["<all_urls>"] });
+    browser.webRequest.onCompleted.addListener(netEnd, { urls: ["<all_urls>"] });
+    browser.webRequest.onErrorOccurred.addListener(netEnd, { urls: ["<all_urls>"] });
+  } catch (e) { diag("taskboard", "[taskboard] stage=net install FAILED " + e.message); }
+
   // downloads 事件：回 native 走 MediaDownloadHelper 产物检测/落盘。
   // 注：扩展 downloads 默认落系统下载目录；native 收到事件后按 URL 原生重下
   // 到应用下载目录并校验，扩展侧取消默认下载避免双份（见 GeckoEngine）。
