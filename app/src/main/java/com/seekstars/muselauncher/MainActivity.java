@@ -2449,6 +2449,10 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 DiagLog.log("page", "started acct=" + a.id + " url=" + DiagLog.safeUrl(url));
+                try {
+                    view.evaluateJavascript(DiagLog.HOOK_SCRIPT, null);
+                } catch (Exception ignored) {
+                }
                 loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
                 if (webErrored.get((int) a.id, false)) {
                     // 新一次加载开始：清错误标记，失败会由 onReceivedError 重新置位
@@ -2485,6 +2489,10 @@ public class MainActivity extends AppCompatActivity {
                             + webErrored.get((int) a.id, false)
                             + " url=" + DiagLog.safeUrl(url));
                     loadStartAt.remove((int) a.id);
+                }
+                try {
+                    view.evaluateJavascript(DiagLog.HOOK_SCRIPT, null);
+                } catch (Exception ignored) {
                 }
                 if (MuseUrlHelper.isMusePage(url)) {
                     view.evaluateJavascript(ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
@@ -2750,11 +2758,20 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
                 if (consoleMessage != null) {
-                    DiagLog.log("console", "acct=" + a.id + " "
-                            + consoleMessage.messageLevel() + " "
-                            + consoleMessage.message() + " ("
-                            + DiagLog.safeUrl(consoleMessage.sourceId())
-                            + ":" + consoleMessage.lineNumber() + ")");
+                    String cmsg = consoleMessage.message() == null
+                            ? "" : consoleMessage.message();
+                    if (cmsg.startsWith("__DIAG__ ")) {
+                        DiagLog.log("diag-js", "acct=" + a.id + " "
+                                + cmsg.substring("__DIAG__ ".length()));
+                    } else if (DiagLog.isNoiseConsole(cmsg)) {
+                        DiagLog.logNoiseSuppressed();
+                    } else {
+                        DiagLog.log("console", "acct=" + a.id + " "
+                                + consoleMessage.messageLevel() + " "
+                                + cmsg + " ("
+                                + DiagLog.safeUrl(consoleMessage.sourceId())
+                                + ":" + consoleMessage.lineNumber() + ")");
+                    }
                 }
                 if (BuildConfig.DEBUG && consoleMessage != null) {
                     Log.d("MuseConsole", consoleMessage.messageLevel() + ": "
