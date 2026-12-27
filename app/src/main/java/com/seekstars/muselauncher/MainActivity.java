@@ -1245,7 +1245,14 @@ public class MainActivity extends AppCompatActivity {
         cachedThemedContext = null;
         // 横竖屏/分屏切换时重算小窗栏宽并按新宽重排预览高度
         applyRailWidth();
-        if (store != null && railAvatars != null && accountList != null) renderAccounts();
+        // gecko13: 旋转不重 inflate，XML 静态背景/按钮色仍是旧配置解析值；
+        // 只 renderAccounts 会出现横屏小窗栏与主区日夜不一致。整套原生主题重刷
+        // （applyThemeToNativeUi 末尾已 renderAccounts）。
+        if (store != null && railAvatars != null && accountList != null) {
+            DiagLog.log("[theme]", "config-changed dark=" + darkTheme
+                    + " previewMode=" + railPreviewMode + " reapply-native-ui");
+            applyThemeToNativeUi();
+        }
     }
 
     /** gecko12：小窗只用于横屏且屏宽足够（>=600dp）的窗口；竖屏、手机窄屏
@@ -1308,6 +1315,20 @@ public class MainActivity extends AppCompatActivity {
         return Math.round((railWidthDp - 28) * 0.6f);
     }
 
+    private void clearPreviewCacheForTheme() {
+        int n = previewCache.size();
+        previewCache.clear();
+        new Thread(() -> {
+            try {
+                java.io.File dir = new java.io.File(getCacheDir(), "previews");
+                java.io.File[] files = dir.listFiles();
+                if (files != null) for (java.io.File f : files) f.delete();
+            } catch (Exception ignored) {
+            }
+        }, "preview-clear").start();
+        DiagLog.log("[theme]", "preview-cache-cleared entries=" + n + " dark=" + darkTheme);
+    }
+
     private void setDarkTheme(boolean dark, boolean showToast) {
         if (darkTheme == dark) return;
         darkTheme = dark;
@@ -1315,8 +1336,12 @@ public class MainActivity extends AppCompatActivity {
         store.setDarkTheme(dark);
         AppCompatDelegate.setDefaultNightMode(
                 dark ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
+        // gecko13: 小窗预览图是旧主题下抓的页面截图，日间横屏会整排深色块
+        // （竖屏无小窗故正常）。切换主题清预览缓存，当前账号延迟重抓。
+        clearPreviewCacheForTheme();
         applyThemeToNativeUi();
         syncThemeToAllWebViews();
+        mainHandler.postDelayed(() -> captureCurrentPreview("theme-change"), 1500L);
         if (showToast) {
             toast(getString(dark ? R.string.toast_theme_dark : R.string.toast_theme_light));
         }
@@ -6333,16 +6358,52 @@ public class MainActivity extends AppCompatActivity {
         toast(getString(R.string.toast_renamed, name));
     }
 
-    private void deleteAccount(long id) {
-        if (USE_GECKO && geckoEngine != null) {
-            geckoEngine.deleteAccountData(id);
-        }
-        Account a = store.findById(id);
+    /** gecko13: 删除确认改弹窗。旧流程只置 confirmDelId 并在抽屉行内渲染
+     *  确认态——从小窗栏/图标栏长按时抽屉关着看不见，池成员更不在抽屉
+     *  列表里，表现为点删除没反应、删不掉。 */
+    private void confirmDeleteAccount(Account a) {
         if (a == null) return;
+        DiagLog.log("[account]", "delete menu acct=" + a.id + " current="
+                + (store != null && store.getCurrentId() == a.id)
+                + " pooled=" + (mergedPools != null
+                && mergedPools.findPoolForAccount(a.id) != null)
+                + " keepAllAlive=" + keepAllAlive);
+        new AlertDialog.Builder(this,
+                darkTheme ? androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+                        : androidx.appcompat.R.style.Theme_AppCompat_Light_Dialog_Alert)
+                .setMessage(getString(R.string.confirm_delete_fmt, a.name))
+                .setPositiveButton(R.string.btn_delete, (d, w) -> {
+                    DiagLog.log("[account]", "delete dialog-confirm acct=" + a.id);
+                    deleteAccount(a.id);
+                })
+                .setNegativeButton(R.string.btn_cancel, (d, w) ->
+                        DiagLog.log("[account]", "delete dialog-cancel acct=" + a.id))
+                .show();
+    }
+
+    private void deleteAccount(long id) {
+        DiagLog.log("[account]", "delete start acct=" + id);
+        Account a = store.findById(id);
+        if (a == null) {
+            DiagLog.log("[account]", "delete abort acct=" + id + " reason=not-found");
+            return;
+        }
+        if (USE_GECKO && geckoEngine != null) {
+            try {
+                geckoEngine.deleteAccountData(id);
+                DiagLog.log("[account]", "delete session-closed acct=" + id);
+            } catch (Exception e) {
+                DiagLog.log("[account]", "delete session FAILED acct=" + id + " "
+                        + e.getClass().getSimpleName());
+            }
+        }
         if (!store.remove(id)) {
+            DiagLog.log("[account]", "delete FAILED acct=" + id + " reason=store-save");
             toast(getString(R.string.toast_config_save_failed));
             return;
         }
+        DiagLog.log("[account]", "delete store-removed acct=" + id
+                + " remaining=" + store.all().size());
         if (multiProfileSupported && profileStore != null) {
             try {
                 Profile p = profileStore.getProfile(profileName(id));
@@ -6373,6 +6434,8 @@ public class MainActivity extends AppCompatActivity {
             destroyWebView(wv);
         }
         // 同步清理：头像图片文件 + 桌面上残留的快捷方式（置灰失效）
+        previewCache.remove(id);
+        try { previewFile(id).delete(); } catch (Exception ignored) {}
         AvatarStore.clear(this, id);
         ShortcutsHelper.disable(this, id);
         editId = -1;
@@ -6383,6 +6446,8 @@ public class MainActivity extends AppCompatActivity {
         renderAccounts();
         refreshMergedPoolBar();
         syncCurrentWebViewPoolHistory();
+        DiagLog.log("[account]", "delete done acct=" + id + " rendered remaining="
+                + store.all().size());
         toast(getString(R.string.toast_deleted));
         long cur = store.getCurrentId();
         if (cur >= 0) switchTo(cur, true);
@@ -6942,7 +7007,7 @@ public class MainActivity extends AppCompatActivity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(6), dp(6), dp(6), dp(6));
         card.setBackground(ContextCompat.getDrawable(tc,
-                active ? R.drawable.bg_row_active : R.drawable.bg_row));
+                active ? R.drawable.bg_row_active : R.drawable.bg_card));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.topMargin = dp(3);
@@ -7034,7 +7099,7 @@ public class MainActivity extends AppCompatActivity {
     private View makeAccountPreview(Context tc, Account a) {
         FrameLayout frame = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(darkTheme ? 0xFF1B1F27 : 0xFFE8ECF3);
+        bg.setColor(ContextCompat.getColor(tc, R.color.card_bg));
         bg.setCornerRadius(dp(10));
         frame.setBackground(bg);
         frame.setClipToOutline(true);
@@ -7875,11 +7940,8 @@ public class MainActivity extends AppCompatActivity {
             items.add(new OverflowMenuItem(getString(R.string.cd_reorder), null, false, false, false,
                     () -> showReorderMenu(a)));
         }
-        items.add(new OverflowMenuItem(getString(R.string.cd_delete), null, false, true, true, () -> {
-            confirmDelId = a.id;
-            editId = -1;
-            renderAccounts();
-        }));
+        items.add(new OverflowMenuItem(getString(R.string.cd_delete), null, false, true, true,
+                () -> confirmDeleteAccount(a)));
         showOverflowMenuPopup(anchor, items);
     }
 
