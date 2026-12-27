@@ -211,6 +211,8 @@ public class MainActivity extends AppCompatActivity {
     private View drawerEmpty;
     private TextView accCount;
     private View btnAddAccount;
+    private TextView btnKeepAlive;
+    private boolean keepAllAlive;
     private ImageView addPlusIcon;
     private TextView addAccountTitle;
     private TextView addAccountSub;
@@ -220,6 +222,22 @@ public class MainActivity extends AppCompatActivity {
     // GeckoView 内核（全功能适配）：默认启用，WebView 代码保留作回滚/插件沙箱
     private static final boolean USE_GECKO = true;
     private GeckoEngine geckoEngine;
+    // 账号小窗预览缓存：内存 + cacheDir/previews/<id>.jpg，抓帧只抓当前账号
+    private final Map<Long, Bitmap> previewCache = new ConcurrentHashMap<>();
+    private final Map<Long, ImageView> previewViews = new ConcurrentHashMap<>();
+    private final Map<Long, TextView> previewPlaceholders = new ConcurrentHashMap<>();
+    private long lastPreviewCaptureAtMs;
+    private boolean previewCaptureInFlight;
+    private final Handler previewHandler = new Handler(Looper.getMainLooper());
+    private final Runnable previewRefreshRunnable = new Runnable() {
+        @Override public void run() {
+            if (drawerLayout != null && drawerContent != null
+                    && drawerLayout.isDrawerOpen(drawerContent)) {
+                captureCurrentPreview("drawer-periodic");
+                previewHandler.postDelayed(this, 15_000L);
+            }
+        }
+    };
     private View emptyState;
     private TextView emptyTile;
     private TextView emptyTitle;
@@ -542,6 +560,8 @@ public class MainActivity extends AppCompatActivity {
         drawerEmpty = findViewById(R.id.drawerEmpty);
         accCount = findViewById(R.id.accCount);
         btnAddAccount = findViewById(R.id.btnAddAccount);
+        btnKeepAlive = findViewById(R.id.btnKeepAlive);
+        keepAllAlive = store.isKeepAllAlive();
         addPlusIcon = findViewById(R.id.addPlusIcon);
         addAccountTitle = findViewById(R.id.addAccountTitle);
         addAccountSub = findViewById(R.id.addAccountSub);
@@ -745,6 +765,11 @@ public class MainActivity extends AppCompatActivity {
         }
         btnRailAdd.setOnClickListener(v -> addAccount());
         btnAddAccount.setOnClickListener(v -> addAccount());
+        if (btnKeepAlive != null) {
+            btnKeepAlive.setOnClickListener(v -> setKeepAllAlive(!keepAllAlive, "button"));
+            refreshKeepAliveButton();
+        }
+        if (keepAllAlive) applyKeepAllAlive("startup");
         findViewById(R.id.btnEmptyAdd).setOnClickListener(v -> addAccount());
         btnFullscreen.setOnClickListener(v -> enterFullscreen());
         setupBackToMuseButton();
@@ -797,6 +822,13 @@ public class MainActivity extends AppCompatActivity {
         drawerLayout.addDrawerListener(new DrawerLayout.SimpleDrawerListener() {
             @Override
             public void onDrawerOpened(@NonNull View drawerView) {
+                if (drawerView == drawerContent) {
+                    captureCurrentPreview("drawer-open");
+                    previewHandler.removeCallbacks(previewRefreshRunnable);
+                    previewHandler.postDelayed(previewRefreshRunnable, 15_000L);
+                    DiagLog.log("[preview]", "refresh periodic start intervalMs=15000 cached="
+                            + previewCache.size());
+                }
                 if (drawerView == drawerContent && taskBoardEnabled && showingTaskTab && taskListDirty) {
                     renderTaskBoard(true);
                 }
@@ -1746,12 +1778,56 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean shouldKeepInactiveWebViewAlive(long accountId) {
-        return autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
+        return keepAllAlive
+                || autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
                 || (taskBoardEnabled && taskBoard.hasRunningTask(accountId))
                 || (activePlugin != null && activeFuelAccountId == accountId)
                 || textChannelRouter.isProtected(accountId)
                 || isNetworkPoolAutoApproveRequired(accountId)
                 || hasSystemNotificationsKeepAlive();
+    }
+
+    private void refreshKeepAliveButton() {
+        if (btnKeepAlive == null) return;
+        btnKeepAlive.setText(keepAllAlive ? R.string.btn_keepalive_on : R.string.btn_keepalive_off);
+        btnKeepAlive.setBackgroundResource(keepAllAlive ? R.drawable.bg_blue_btn : R.drawable.bg_card);
+        btnKeepAlive.setTextColor(keepAllAlive ? 0xFFFFFFFF
+                : ContextCompat.getColor(this, R.color.text_muted));
+    }
+
+    private void setKeepAllAlive(boolean enabled, String reason) {
+        keepAllAlive = enabled;
+        store.setKeepAllAlive(enabled);
+        refreshKeepAliveButton();
+        DiagLog.log("[keepalive]", "toggle enabled=" + enabled + " reason=" + reason
+                + " sessions=" + (geckoEngine != null ? geckoEngine.sessionCount() : 0)
+                + " accounts=" + store.all().size());
+        if (enabled) applyKeepAllAlive(reason);
+        else if (geckoEngine != null) geckoEngine.setKeepAllAlive(false, store.all().size());
+        toast(enabled ? "保活已开启：所有窗口不休眠" : "保活已关闭");
+    }
+
+    /** 保活开启：容量放开到账号数、全部 session active、取消回收、恢复定时器。 */
+    private void applyKeepAllAlive(String reason) {
+        if (!keepAllAlive) return;
+        int cap = Math.max(store.all().size(), webViews != null ? webViews.size() + 1 : 1);
+        if (webViews != null) webViews.setMaxAlive(cap);
+        cancelDelayedEviction();
+        resumeWebViewTimersIfNeeded();
+        if (geckoEngine != null) {
+            geckoEngine.setKeepAllAlive(true, store.all().size());
+            geckoEngine.keepAliveAllSessions("keepalive-" + reason);
+        }
+        if (webViews != null) {
+            for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+                WebView wv = en.getValue();
+                if (wv == null) continue;
+                wv.onResume();
+                if (wv != currentWebView) wv.setVisibility(View.INVISIBLE);
+            }
+        }
+        DiagLog.log("[keepalive]", "apply reason=" + reason + " capacity=" + cap
+                + " sessions=" + (geckoEngine != null ? geckoEngine.sessionCount() : 0));
     }
 
     private void setSystemNotificationsEnabled(boolean enabled) {
@@ -2134,6 +2210,7 @@ public class MainActivity extends AppCompatActivity {
             btnAddAccount.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_addcard));
         }
         if (addPlusIcon != null) addPlusIcon.setImageTintList(blueTint);
+        refreshKeepAliveButton();
         if (addAccountTitle != null) addAccountTitle.setTextColor(textPrimary);
         if (addAccountSub != null) addAccountSub.setTextColor(textMuted);
         if (shieldIcon != null) shieldIcon.setImageTintList(iconSearchTint);
@@ -2641,6 +2718,9 @@ public class MainActivity extends AppCompatActivity {
         if (autoApproveLevel >= AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             geckoEngine.ensureMaxAliveSessions(6);
             if (webViews != null) webViews.setMaxAlive(6);
+        }
+        if (keepAllAlive) {
+            geckoEngine.setKeepAllAlive(true, store != null ? store.all().size() : 0);
         }
         DiagLog.log("[chain]", "engine init (USE_GECKO) capacity=" + geckoEngine.maxAliveSessions()
                 + " autoApproveLevel=L" + autoApproveLevel);
@@ -4035,7 +4115,11 @@ public class MainActivity extends AppCompatActivity {
         inBackground = true;
         backgroundedAtMs = SystemClock.uptimeMillis();
         boolean keepAlivePool = hasActiveNetworkPoolKeepAlive() || hasSystemNotificationsKeepAlive();
-        if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND && !keepAlivePool) {
+        if (keepAllAlive) {
+            DiagLog.log("[keepalive]", "intercept background-evict onStop sessions="
+                    + (geckoEngine != null ? geckoEngine.sessionCount() : 0));
+            applyKeepAllAlive("onStop");
+        } else if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND && !keepAlivePool) {
             scheduleDelayedEviction();
         }
         if (geckoEngine != null && autoApproveLevel >= AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
@@ -4044,7 +4128,7 @@ public class MainActivity extends AppCompatActivity {
         // 退到后台且无正在进行的语音通话/文件下载/L3 全后台保活/联合工作组保活时暂停 WebView 定时器，降低耗电
         if (currentWebView != null && !timersPaused
                 && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND
-                && !keepAlivePool
+                && !keepAllAlive && !keepAlivePool
                 && activeWebDownloads.isEmpty() && !hasActiveAudioRecording()) {
             try {
                 currentWebView.pauseTimers();
@@ -4065,7 +4149,11 @@ public class MainActivity extends AppCompatActivity {
                 downloadExecutor.execute(() -> mergedPools.pruneHandoffMedia());
             }
         }
-        if (ResourcePolicy.shouldEvictInactiveWebViewsImmediately(level)) {
+        if (keepAllAlive) {
+            DiagLog.log("[keepalive]", "intercept trim-evict level=" + level + " sessions="
+                    + (geckoEngine != null ? geckoEngine.sessionCount() : 0));
+            if (geckoEngine != null) geckoEngine.keepAliveAllSessions("trim");
+        } else if (ResourcePolicy.shouldEvictInactiveWebViewsImmediately(level)) {
             cancelDelayedEviction();
             boolean criticalMem = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
                     || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE;
@@ -4076,6 +4164,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void scheduleDelayedEviction() {
+        if (keepAllAlive) {
+            DiagLog.log("[keepalive]", "intercept scheduleDelayedEviction");
+            return;
+        }
         if (delayedEvictPending || isFinishing() || isDestroyed()) return;
         if (webViews == null || webViews.size() <= 1) return;
         delayedEvictPending = true;
@@ -4133,6 +4225,11 @@ public class MainActivity extends AppCompatActivity {
 
     /** 回收全部隐藏态非当前 WebView（保留当前账号页与所有账号的 Profile 登录数据），立即释放渲染进程内存 */
     private void evictInactiveWebViews(boolean respectRunningTasks) {
+        if (keepAllAlive) {
+            DiagLog.log("[keepalive]", "intercept evictInactive sessions="
+                    + (geckoEngine != null ? geckoEngine.sessionCount() : 0));
+            return;
+        }
         if (webViews == null) return;
         int evicted = 0;
         boolean markedTask = false;
@@ -6024,6 +6121,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean switchTo(long id, boolean animate) {
+        // 切走前抓当前账号一帧缓存，切回列表即有小窗（不阻塞切换）
+        if (store != null && store.getCurrentId() != id) {
+            captureCurrentPreview("before-switch");
+        }
         Account a = store.findById(id);
         if (a == null || a.hibernated) return false;
         Account previous = store.findById(store.getCurrentId());
@@ -6089,8 +6190,11 @@ public class MainActivity extends AppCompatActivity {
         // M4: LRU 驱逐超出上限的旧账号页面（当前激活工作组成员受保护不被驱逐）
         boolean markedEvicted = false;
         // touchAndEvict 已移除条目，先 snapshot 才能拿到旧 handle 真正 destroy/close session
+        if (keepAllAlive) applyKeepAllAlive("switch");
         Map<Long, WebView> beforeEvict = webViews.snapshot();
-        for (long evictedId : webViews.touchAndEvict(a.id, target, collectProtectedWebViewAccountIds())) {
+        for (long evictedId : webViews.touchAndEvict(a.id, target,
+                keepAllAlive ? new java.util.HashSet<>(beforeEvict.keySet())
+                        : collectProtectedWebViewAccountIds())) {
             WebView old = beforeEvict.get(evictedId);
             DiagLog.log("[switch]", "handle-lru-evict acct=" + evictedId
                     + " destroyed=" + (old != null) + " capacity=" + webViews.maxAlive());
@@ -6295,6 +6399,8 @@ public class MainActivity extends AppCompatActivity {
         Context tc = themedContext();
         railAvatars.removeAllViews();
         accountList.removeAllViews();
+        previewViews.clear();
+        previewPlaceholders.clear();
         String q = query();
         int[] shownRef = new int[]{0};
         Set<Long> pooledIds = renderMergedPoolsInSidebar(tc, q, shownRef);
@@ -6705,6 +6811,119 @@ public class MainActivity extends AppCompatActivity {
         return row;
     }
 
+    /** 账号小窗预览：整宽 16:10，缓存图 centerCrop，未打开/无缓存占位。 */
+    private View makeAccountPreview(Context tc, Account a) {
+        FrameLayout frame = new FrameLayout(this);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(darkTheme ? 0xFF1B1F27 : 0xFFE8ECF3);
+        bg.setCornerRadius(dp(10));
+        frame.setBackground(bg);
+        frame.setClipToOutline(true);
+        frame.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(10));
+            }
+        });
+        ImageView img = new ImageView(this);
+        img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        frame.addView(img, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView placeholder = new TextView(this);
+        boolean alive = geckoEngine != null && geckoEngine.hasSession(a.id);
+        placeholder.setText(alive ? a.name : a.name + "\n" + getString(R.string.status_not_logged));
+        placeholder.setTextColor(ContextCompat.getColor(tc, R.color.text_muted));
+        placeholder.setTextSize(13f);
+        placeholder.setTypeface(null, Typeface.BOLD);
+        placeholder.setGravity(Gravity.CENTER);
+        frame.addView(placeholder, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        Bitmap bmp = previewBitmapFor(a.id);
+        if (bmp != null) {
+            img.setImageBitmap(bmp);
+            placeholder.setVisibility(View.GONE);
+            DiagLog.log("[preview]", "cache-hit acct=" + a.id + " size="
+                    + bmp.getWidth() + "x" + bmp.getHeight());
+        } else {
+            DiagLog.log("[preview]", "cache-miss acct=" + a.id + " alive=" + alive);
+        }
+        previewViews.put(a.id, img);
+        previewPlaceholders.put(a.id, placeholder);
+        return frame;
+    }
+
+    private Bitmap previewBitmapFor(long accountId) {
+        Bitmap bmp = previewCache.get(accountId);
+        if (bmp != null && !bmp.isRecycled()) return bmp;
+        try {
+            java.io.File f = previewFile(accountId);
+            if (f.isFile() && f.length() > 0) {
+                Bitmap loaded = BitmapFactory.decodeFile(f.getAbsolutePath());
+                if (loaded != null) {
+                    previewCache.put(accountId, loaded);
+                    return loaded;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private java.io.File previewFile(long accountId) {
+        java.io.File dir = new java.io.File(getCacheDir(), "previews");
+        if (!dir.exists()) dir.mkdirs();
+        return new java.io.File(dir, accountId + ".jpg");
+    }
+
+    /** 抓当前账号预览并缓存（节流 3s，异步不阻塞切换/保活）。 */
+    private void captureCurrentPreview(String reason) {
+        if (!USE_GECKO || geckoEngine == null || store == null) return;
+        long acct = store.getCurrentId();
+        if (acct < 0) return;
+        long now = SystemClock.uptimeMillis();
+        if (previewCaptureInFlight || now - lastPreviewCaptureAtMs < 3_000L) {
+            DiagLog.log("[preview]", "capture skipped reason=" + reason + " acct=" + acct
+                    + " inFlight=" + previewCaptureInFlight);
+            return;
+        }
+        previewCaptureInFlight = true;
+        lastPreviewCaptureAtMs = now;
+        geckoEngine.captureCurrentPreview(bmp -> {
+            previewCaptureInFlight = false;
+            try {
+                int targetW = 480;
+                Bitmap scaled = bmp;
+                if (bmp.getWidth() > targetW) {
+                    int targetH = Math.max(1, bmp.getHeight() * targetW / bmp.getWidth());
+                    scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true);
+                }
+                previewCache.put(acct, scaled);
+                final Bitmap toSave = scaled;
+                new Thread(() -> {
+                    try (java.io.FileOutputStream out =
+                                 new java.io.FileOutputStream(previewFile(acct))) {
+                        toSave.compress(Bitmap.CompressFormat.JPEG, 72, out);
+                    } catch (Exception e) {
+                        DiagLog.log("[preview]", "save FAILED acct=" + acct + " "
+                                + e.getClass().getSimpleName());
+                    }
+                }, "preview-save").start();
+                ImageView img = previewViews.get(acct);
+                if (img != null) img.setImageBitmap(scaled);
+                TextView ph = previewPlaceholders.get(acct);
+                if (ph != null) ph.setVisibility(View.GONE);
+                DiagLog.log("[preview]", "cached acct=" + acct + " reason=" + reason
+                        + " size=" + scaled.getWidth() + "x" + scaled.getHeight());
+            } catch (Exception e) {
+                DiagLog.log("[preview]", "cache FAILED acct=" + acct + " "
+                        + e.getClass().getSimpleName());
+            }
+        }, fail -> {
+            previewCaptureInFlight = false;
+            DiagLog.log("[preview]", "capture-fail acct=" + acct + " reason=" + reason
+                    + " fail=" + fail);
+        });
+    }
+
     private View makeDrawerRow(Context tc, Account a) {
         int colorText = ContextCompat.getColor(tc, R.color.text_primary);
         int colorMuted = ContextCompat.getColor(tc, R.color.text_muted);
@@ -6719,7 +6938,7 @@ public class MainActivity extends AppCompatActivity {
         row.setPadding(dp(10), dp(9), dp(10), dp(9));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.bottomMargin = dp(4);
+        rlp.bottomMargin = dp(10);
         row.setLayoutParams(rlp);
 
         // 删除确认态
@@ -6830,8 +7049,14 @@ public class MainActivity extends AppCompatActivity {
         topRow.addView(info);
         topRow.addView(makeIconBtn(tc, R.drawable.ic_more, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_more_actions), v -> showAccountRowMenu(v, a)));
-        row.addView(topRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 小窗预览：侧栏整宽横向矩形约 16:10（274dp 抽屉内约 234x146dp），
+        // 状态文字行在小窗下方，一屏约 3 个，超出 ScrollView 上下滑。
+        row.addView(makeAccountPreview(tc, a), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(146)));
+        LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        topLp.topMargin = dp(8);
+        row.addView(topRow, topLp);
 
         if (a.logged) {
             AccountProfileSyncHelper.DrawerQuotaState qs = resolveDrawerQuotaState(
@@ -12223,6 +12448,11 @@ public class MainActivity extends AppCompatActivity {
         btnMore.setLayoutParams(moreLp);
         headerTop.addView(btnMore);
 
+        // 池卡片小窗：活动成员窗口整宽 16:10 预览，文字行在下方
+        LinearLayout.LayoutParams poolPreviewLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(146));
+        poolPreviewLp.bottomMargin = dp(8);
+        header.addView(makeAccountPreview(tc, activeMember), poolPreviewLp);
         header.addView(headerTop, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
