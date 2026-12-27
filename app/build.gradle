@@ -10,8 +10,8 @@ android {
         applicationId "com.seekstars.muselauncher.diag"
         minSdk 29
         targetSdk 34
-        versionCode 16
-        versionName "1.8.0-rc.1-diag3"
+        versionCode 17
+        versionName "1.8.0-rc.1-diag4"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
