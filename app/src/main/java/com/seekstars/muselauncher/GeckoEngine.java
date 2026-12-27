@@ -803,11 +803,33 @@ public final class GeckoEngine {
                 header -> callback.accept(header.contains("hatch_sess=")));
     }
 
-    /** 设置 theme cookie（替代 CookieManager.setCookie）。 */
-    public void setThemeCookie(boolean dark) {
-        // 复用 ThemeCookieHelper 的 DOM 同步脚本经 eval 设置 document.cookie，
-        // 与扩展 cookies API 双写中取页面世界一路（SameSite/Secure 由页面 origin 决定）。
-        eval(currentAccountId, ThemeCookieHelper.buildDomThemeSyncScript(dark), null);
+    /** gecko18: 设置 theme cookie（替代 CookieManager.setCookie）。
+     *  原版先经 CookieManager 写 Domain=.muse.ai cookie 再同步 DOM；
+     *  Gecko 此前只跑 DOM 脚本靠 document.cookie，页面 React 按旧
+     *  cookie 状态回滚 class，表现为左栏已切日间、主区仍深色。
+     *  现在按账号 store 经扩展 cookies API 写 cookie（保留已有字段），
+     *  写完再 DOM 同步；DOM 脚本同时兜底 document.cookie。 */
+    public void setThemeCookie(long accountId, boolean dark) {
+        cookiesHeader(accountId, "https://muse.ai/", header -> {
+            try {
+                org.json.JSONObject c = new org.json.JSONObject();
+                c.put("name", ThemeCookieHelper.THEME_COOKIE_NAME);
+                c.put("value", ThemeCookieHelper.buildThemeCookieValue(header, dark));
+                c.put("domain", ".muse.ai");
+                c.put("path", "/");
+                c.put("secure", true);
+                c.put("expirationDate", System.currentTimeMillis() / 1000L + 31536000L);
+                org.json.JSONArray arr = new org.json.JSONArray();
+                arr.put(c);
+                importCookies(accountId, "https://muse.ai/", arr, ok ->
+                        DiagLog.log("[theme]", "cookie-api acct=" + accountId
+                                + " dark=" + dark + " ok=" + ok));
+            } catch (Exception e) {
+                DiagLog.log("[theme]", "cookie-api acct=" + accountId
+                        + " FAILED " + e.getClass().getSimpleName());
+            }
+            eval(accountId, ThemeCookieHelper.buildDomThemeSyncScript(dark), null);
+        });
     }
 
     // ---------- 消息分发 ----------
