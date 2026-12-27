@@ -2,6 +2,9 @@ package com.seekstars.muselauncher;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ContentResolver;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -30,7 +33,10 @@ import org.mozilla.geckoview.WebExtension;
 import org.mozilla.geckoview.WebRequestError;
 import org.mozilla.geckoview.WebResponse;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -65,8 +71,9 @@ import java.util.function.Consumer;
  * - 插件虚拟 origin 文件供给无 shouldInterceptRequest 等价物：插件沙箱
  *   保留 WebView 混合方案（MainActivity 原路径不变，插件燃料仍借账号
  *   session 的 eval 桥）。后续 loopback 方案需改 origin，未启用。
- * - cookie storeId 与 contextId 映射需真机验证；cookies 命令默认不带
- *   storeId（默认 store），多账号 cookie 备份可能串号，见 cookiesGet 注释。
+ * - cookie：contextId 对应扩展 storeId=firefox-container-<contextId>
+ *   （background 枚举 getAllCookieStores 匹配后带 storeId 查询；不带
+ *   storeId 只查默认 store，隔离账号必然查不到 hatch_sess）。
  */
 public final class GeckoEngine {
 
@@ -126,6 +133,10 @@ public final class GeckoEngine {
     private GeckoResult<GeckoSession.PromptDelegate.PromptResponse> pendingFileResult;
     private GeckoSession.PromptDelegate.FilePrompt pendingFilePrompt;
     private GeckoSession.PermissionDelegate.Callback pendingAndroidPermCallback;
+    private GeckoSession.PermissionDelegate.MediaCallback pendingMediaCallback;
+    private GeckoSession.PermissionDelegate.MediaSource[] pendingMediaVideo;
+    private GeckoSession.PermissionDelegate.MediaSource[] pendingMediaAudio;
+    private static final int REQ_GECKO_MEDIA_PERM = 10023;
 
     // 最近一次代理设置（background port 重连后重发）
     private JSONObject lastProxyMessage;
@@ -159,7 +170,18 @@ public final class GeckoEngine {
     /** 确保 runtime + 扩展就绪（幂等）。 */
     public void ensureStarted() {
         GeckoRuntime rt = runtime(activity);
-        if (extension == null) installExtension(rt);
+        if (extension == null) {
+            installExtension(rt);
+        } else {
+            // Activity 重建后新 engine 必须重绑 delegate，否则桥事件
+            // 仍归旧 engine/host，eval 全丢。
+            extension.setMessageDelegate(messageDelegate, NATIVE_APP);
+            for (GeckoSession sess : sessionAccount.keySet()) {
+                sess.getWebExtensionController()
+                        .setMessageDelegate(extension, messageDelegate, NATIVE_APP);
+            }
+            DiagLog.log("[gecko]", "diag-ext delegate rebound");
+        }
     }
 
     private void installExtension(@NonNull GeckoRuntime rt) {
@@ -177,6 +199,12 @@ public final class GeckoEngine {
                                     .setMessageDelegate(ext, messageDelegate, NATIVE_APP);
                         }
                         DiagLog.log("[gecko]", "diag-ext installed id=" + ext.id);
+                        List<Runnable> loads;
+                        synchronized (pendingExtensionLoads) {
+                            loads = new ArrayList<>(pendingExtensionLoads);
+                            pendingExtensionLoads.clear();
+                        }
+                        for (Runnable r : loads) r.run();
                         if (lastProxyMessage != null) sendBackground(lastProxyMessage);
                     },
                     error -> DiagLog.log("[gecko]", "diag-ext install FAILED "
@@ -185,6 +213,30 @@ public final class GeckoEngine {
         } catch (Exception e) {
             DiagLog.log("[gecko]", "diag-ext install exception " + e.getClass().getSimpleName());
         }
+    }
+
+    private final List<Runnable> pendingExtensionLoads = new ArrayList<>();
+
+    /** 扩展未装好前不 loadUri，否则首屏错过 content script 注入；3s 兜底。 */
+    private void loadWhenExtensionReady(@NonNull GeckoSession s, @NonNull String url) {
+        if (extension != null) {
+            s.loadUri(url);
+            return;
+        }
+        final boolean[] done = {false};
+        Runnable load = () -> {
+            if (done[0]) return;
+            done[0] = true;
+            try {
+                s.loadUri(url);
+            } catch (Exception ignored) {
+            }
+        };
+        synchronized (pendingExtensionLoads) {
+            pendingExtensionLoads.add(load);
+        }
+        mainHandler.postDelayed(load, 3000L);
+        DiagLog.log("[gecko]", "load queued until diag-ext ready " + DiagLog.safeUrl(url));
     }
 
     private GeckoSession newSession(@NonNull String contextId, long accountId) {
@@ -213,12 +265,26 @@ public final class GeckoEngine {
      */
     public boolean activateAccount(long accountId, @NonNull String startUrl,
                                    @Nullable Set<Long> protectedIds) {
+        return activateAccount(accountId, startUrl, protectedIds, true);
+    }
+
+    /**
+     * show=false 为后台激活（燃料/池预热/旁聊）：建 session 并加载，
+     * 但不抢 GeckoView 显示、不改 currentAccountId。旧版无条件
+     * showSession，后台预热会把前台画面顶掉且账号归属脱钩。
+     */
+    public boolean activateAccount(long accountId, @NonNull String startUrl,
+                                   @Nullable Set<Long> protectedIds, boolean show) {
         ensureStarted();
         GeckoSession existing = sessions.get(accountId);
-        currentAccountId = accountId;
+        if (show) currentAccountId = accountId;
         if (existing != null) {
             existing.setActive(true);
-            showSession(existing);
+            if (show) {
+                List<GeckoSession> stack = popups.get(accountId);
+                showSession(stack != null && !stack.isEmpty()
+                        ? stack.get(stack.size() - 1) : existing);
+            }
             DiagLog.log("[gecko]", "activate existing acct=" + accountId
                     + " url=" + DiagLog.safeUrl(urls.get(accountId)));
             return false;
@@ -226,7 +292,7 @@ public final class GeckoEngine {
         GeckoSession s = newSession(contextIdForAccount(accountId), accountId);
         s.open(runtime(activity));
         sessions.put(accountId, s);
-        showSession(s);
+        if (show) showSession(s);
         for (long evictedId : sessions.touchAndEvict(accountId, s, protectedIds)) {
             GeckoSession old = sessions.remove(evictedId);
             if (old != null) {
@@ -234,9 +300,9 @@ public final class GeckoEngine {
                 closeSessionTree(evictedId, old);
             }
         }
-        DiagLog.log("[gecko]", "activate new acct=" + accountId
+        DiagLog.log("[gecko]", "activate new acct=" + accountId + " show=" + show
                 + " load=" + DiagLog.safeUrl(startUrl));
-        s.loadUri(startUrl);
+        loadWhenExtensionReady(s, startUrl);
         return true;
     }
 
@@ -294,7 +360,11 @@ public final class GeckoEngine {
     private void closeSessionTree(long accountId, @NonNull GeckoSession main) {
         List<GeckoSession> stack = popups.remove(accountId);
         if (stack != null) {
-            for (GeckoSession popup : stack) closeQuietly(popup);
+            for (GeckoSession popup : stack) {
+                contentPorts.remove(popup);
+                sessionAccount.remove(popup);
+                closeQuietly(popup);
+            }
         }
         contentPorts.remove(main);
         sessionAccount.remove(main);
@@ -329,24 +399,26 @@ public final class GeckoEngine {
      */
     public void eval(long accountId, @NonNull String script,
                      @Nullable ValueCallback<String> callback) {
+        evalRetry(accountId, script, callback, 0);
+    }
+
+    private void evalRetry(long accountId, @NonNull String script,
+                           @Nullable ValueCallback<String> callback, int attempt) {
         GeckoSession s = sessions.get(accountId);
         WebExtension.Port port = s != null ? contentPorts.get(s) : null;
-        if (port == null) {
-            // 页面尚未加载/content script 未连接：稍后重试一次
-            mainHandler.postDelayed(() -> {
-                GeckoSession s2 = sessions.get(accountId);
-                WebExtension.Port p2 = s2 != null ? contentPorts.get(s2) : null;
-                if (p2 == null) {
-                    DiagLog.log("[gecko]", "eval dropped (no port) acct=" + accountId
-                            + " script=" + DiagLog.sanitize(script.substring(0, Math.min(80, script.length()))));
-                    if (callback != null) callback.onReceiveValue("null");
-                } else {
-                    evalViaPort(p2, script, callback);
-                }
-            }, 1200L);
+        if (port != null) {
+            evalViaPort(port, script, callback);
             return;
         }
-        evalViaPort(port, script, callback);
+        // 顶层 frame content port 尚未 hello 注册（页面加载中/SPA 跳转后
+        // 新文档 content script 重连）：重试约 6s，仍无才丢弃并留日志。
+        if (attempt >= 5) {
+            DiagLog.log("[gecko]", "eval dropped (no top port) acct=" + accountId
+                    + " script=" + DiagLog.sanitize(script.substring(0, Math.min(80, script.length()))));
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        mainHandler.postDelayed(() -> evalRetry(accountId, script, callback, attempt + 1), 1200L);
     }
 
     private void evalViaPort(@NonNull WebExtension.Port port, @NonNull String script,
@@ -389,11 +461,17 @@ public final class GeckoEngine {
         sendBackground(msg);
     }
 
+    private final List<JSONObject> pendingBackground = new ArrayList<>();
+
     private void sendBackground(@NonNull JSONObject msg) {
         WebExtension.Port port = backgroundPort;
         if (port == null) {
-            DiagLog.log("[gecko]", "background port not ready, drop type="
-                    + msg.optString("type"));
+            // background 未连接时排队（登录探测常在页面完成时抢跑），
+            // 连接后 flush；旧版直接丢弃导致探测回调超时判未登录。
+            synchronized (pendingBackground) {
+                if (pendingBackground.size() < 50) pendingBackground.add(msg);
+            }
+            DiagLog.log("[gecko]", "background queued type=" + msg.optString("type"));
             return;
         }
         try {
@@ -411,25 +489,29 @@ public final class GeckoEngine {
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", "proxy-set");
-            msg.put("enabled", port > 0);
+            // port<0：代理已配置但中继失败 -> 指向黑洞端口 fail-closed，
+            // 绝不因失败变直连（IP 泄漏）。port=0 才是用户直连。
+            msg.put("enabled", port != 0);
             msg.put("host", "127.0.0.1");
-            msg.put("port", port);
+            msg.put("port", port > 0 ? port : 9);
             msg.put("accountId", accountId);
             lastProxyMessage = msg;
             sendBackground(msg);
         } catch (Exception ignored) {
         }
-        DiagLog.log("[gecko]", "proxy acct=" + accountId + " relayPort=" + port);
+        DiagLog.log("[proxy-gecko]", "acct=" + accountId + " state=" + (port > 0 ? "relay" : port < 0 ? "failed-blackhole" : "direct") + " relayPort=" + port);
     }
 
     // ---------- Cookie（扩展 cookies API） ----------
 
-    /** Cookie 备份导出：扩展 cookies API 返回 JSON 数组（异步，失败回 null）。 */
-    public void exportCookies(String url, Consumer<org.json.JSONArray> callback) {
+    /** Cookie 备份导出（按账号 contextId 对应 store，异步，失败回 null）。 */
+    public void exportCookies(long accountId, String url, Consumer<org.json.JSONArray> callback) {
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", "cookies-get");
             msg.put("url", url);
+            msg.put("contextId", contextIdForAccount(accountId));
+            msg.put("accountId", accountId);
             backgroundCommand(msg, resp -> {
                 org.json.JSONArray arr = resp != null && resp.optBoolean("ok")
                         ? resp.optJSONArray("cookies") : null;
@@ -440,13 +522,15 @@ public final class GeckoEngine {
         }
     }
 
-    /** Cookie 备份导入：把导出的数组写回扩展 cookies API。 */
-    public void importCookies(String url, org.json.JSONArray cookies,
+    /** Cookie 备份导入：写回该账号 contextId 对应 store。 */
+    public void importCookies(long accountId, String url, org.json.JSONArray cookies,
                               Consumer<Boolean> callback) {
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", "cookies-set");
             msg.put("url", url);
+            msg.put("contextId", contextIdForAccount(accountId));
+            msg.put("accountId", accountId);
             msg.put("cookies", cookies != null ? cookies : new org.json.JSONArray());
             backgroundCommand(msg, resp -> {
                 if (callback != null) {
@@ -466,17 +550,22 @@ public final class GeckoEngine {
     }
 
     /**
-     * 读取账号 cookie 头（name=value; ...）。storeId 与 contextId 映射未真机
-     * 验证，当前不带 storeId（默认 store）；多账号下可能取到当前账号的，
-     * 调用方仅用于下载/探测等容错场景。
+     * 读取账号 cookie 头（name=value; ...）。必须按账号 contextId 对应
+     * storeId=firefox-container-<contextId> 查询：不带 storeId 只查默认
+     * store，contextId 隔离账号的 hatch_sess 永远查不到（全显示未登录根因）。
+     * 日志只记 cookie 名与 store，不记值。
      */
-    public void cookiesHeader(@NonNull String url, @NonNull Consumer<String> callback) {
+    public void cookiesHeader(long accountId, @NonNull String url,
+                              @NonNull Consumer<String> callback) {
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", "cookies-get");
             msg.put("url", url);
+            msg.put("contextId", contextIdForAccount(accountId));
+            msg.put("accountId", accountId);
             backgroundCommand(msg, resp -> {
                 StringBuilder sb = new StringBuilder();
+                StringBuilder names = new StringBuilder();
                 if (resp != null && resp.optBoolean("ok")) {
                     JSONArray cookies = resp.optJSONArray("cookies");
                     if (cookies != null) {
@@ -485,19 +574,27 @@ public final class GeckoEngine {
                             if (c == null) continue;
                             if (sb.length() > 0) sb.append("; ");
                             sb.append(c.optString("name")).append("=").append(c.optString("value"));
+                            if (names.length() > 0) names.append(",");
+                            names.append(c.optString("name"));
                         }
                     }
                 }
+                DiagLog.log("[login-probe]", "acct=" + accountId
+                        + " store=" + (resp != null ? resp.optString("storeIdUsed", "?") : "timeout")
+                        + " stores=" + (resp != null ? resp.optString("stores", "?") : "?")
+                        + " names=[" + names + "]"
+                        + " logged=" + sb.toString().contains("hatch_sess="));
                 callback.accept(sb.toString());
             });
         } catch (Exception e) {
+            DiagLog.log("[login-probe]", "acct=" + accountId + " FAILED " + e.getClass().getSimpleName());
             callback.accept("");
         }
     }
 
-    /** 登录探测：cookie 中是否含 hatch_sess。 */
-    public void probeLoggedIn(@NonNull Consumer<Boolean> callback) {
-        cookiesHeader("https://muse.ai/",
+    /** 登录探测：该账号 cookie 中是否含 hatch_sess。 */
+    public void probeLoggedIn(long accountId, @NonNull Consumer<Boolean> callback) {
+        cookiesHeader(accountId, "https://muse.ai/",
                 header -> callback.accept(header.contains("hatch_sess=")));
     }
 
@@ -518,7 +615,7 @@ public final class GeckoEngine {
                                                      @NonNull Object message,
                                                      @NonNull WebExtension.MessageSender sender) {
                     if (message instanceof JSONObject) {
-                        handleExtensionMessage((JSONObject) message, sender.session);
+                        handleExtensionMessage((JSONObject) message, sender.session, null);
                     }
                     return GeckoResult.fromValue(null);
                 }
@@ -531,8 +628,16 @@ public final class GeckoEngine {
                         backgroundPort = port;
                         DiagLog.log("[gecko]", "background port connected");
                         if (lastProxyMessage != null) sendBackground(lastProxyMessage);
+                        List<JSONObject> queued;
+                        synchronized (pendingBackground) {
+                            queued = new ArrayList<>(pendingBackground);
+                            pendingBackground.clear();
+                        }
+                        for (JSONObject q : queued) sendBackground(q);
                     } else {
-                        contentPorts.put(senderSession, port);
+                        // 不在此注册 eval port：all_frames 下 iframe 也会连接，
+                        // 后连的 iframe 会覆盖顶层 port，探针/自动同意脚本
+                        // 落进 iframe 失效。等 content-hello 确认顶层再注册。
                         DiagLog.log("[gecko]", "content port connected acct="
                                 + accountOf(senderSession) + " url="
                                 + DiagLog.safeUrl(port.sender.url));
@@ -542,7 +647,7 @@ public final class GeckoEngine {
                         public void onPortMessage(@NonNull Object message,
                                                   @NonNull WebExtension.Port p) {
                             if (message instanceof JSONObject) {
-                                handleExtensionMessage((JSONObject) message, p.sender.session);
+                                handleExtensionMessage((JSONObject) message, p.sender.session, p);
                             }
                         }
 
@@ -555,17 +660,35 @@ public final class GeckoEngine {
                 }
             };
 
-    private void handleExtensionMessage(@NonNull JSONObject msg, @Nullable GeckoSession sender) {
+    private void handleExtensionMessage(@NonNull JSONObject msg, @Nullable GeckoSession sender,
+                                        @Nullable WebExtension.Port port) {
         String type = msg.optString("type");
         long accountId = accountOf(sender);
         switch (type) {
+            case "content-hello": {
+                boolean top = msg.optBoolean("top");
+                if (top && sender != null && port != null) {
+                    contentPorts.put(sender, port);
+                }
+                DiagLog.log("[gecko]", "content-hello acct=" + accountId + " top=" + top
+                        + " url=" + DiagLog.safeUrl(msg.optString("url")));
+                break;
+            }
             case "diag": {
-                String text = msg.optString("kind") + " " + DiagLog.sanitize(msg.optString("text"));
+                String kind = msg.optString("kind");
+                String text = kind + " " + DiagLog.sanitize(msg.optString("text"));
                 if (text.length() > 700) text = text.substring(0, 700);
-                DiagLog.log("[gecko-js]", "acct=" + accountId + " " + text);
+                String tag = "autoapprove".equals(kind) ? "[autoapprove]"
+                        : "briefing".equals(kind) ? "[briefing]" : "[gecko-js]";
+                DiagLog.log(tag, "acct=" + accountId + " " + text);
                 break;
             }
             case "bridge": {
+                if (!"onChunk".equals(msg.optString("method"))
+                        && !"onMediaChunk".equals(msg.optString("method"))) {
+                    DiagLog.log("[bridge]", "acct=" + accountId + " "
+                            + msg.optString("name") + "." + msg.optString("method"));
+                }
                 JSONArray args = msg.optJSONArray("args");
                 host.onBridgeEvent(accountId, msg.optString("name"),
                         msg.optString("method"), args != null ? args : new JSONArray());
@@ -574,6 +697,11 @@ public final class GeckoEngine {
             case "eval-result": {
                 long id = msg.optLong("id", -1L);
                 ValueCallback<String> cb = pendingEvals.remove(id);
+                String evalError = msg.isNull("error") ? null : msg.optString("error");
+                if (evalError != null && !evalError.isEmpty()) {
+                    DiagLog.log("[gecko]", "eval error acct=" + accountId + " "
+                            + DiagLog.sanitize(evalError));
+                }
                 if (cb != null) {
                     String error = msg.isNull("error") ? null : msg.optString("error");
                     Object result = msg.opt("result");
@@ -584,9 +712,10 @@ public final class GeckoEngine {
                         encoded = "null";
                     } else if (result == null || result == JSONObject.NULL) {
                         encoded = "null";
+                    } else if ("number".equals(msg.optString("kind"))
+                            || "boolean".equals(msg.optString("kind"))) {
+                        encoded = String.valueOf(result);
                     } else {
-                        // content 侧已把结果转成字符串（原样或 JSON），
-                        // 这里再 JSON 编码以匹配 WebView ValueCallback 语义
                         encoded = JSONObject.quote(String.valueOf(result));
                     }
                     mainHandler.post(() -> cb.onReceiveValue(encoded));
@@ -594,6 +723,7 @@ public final class GeckoEngine {
                 break;
             }
             case "download-created": {
+                if (isDuplicateDownload(msg.optString("url"))) break;
                 host.onDownload(accountId >= 0 ? accountId : currentAccountId,
                         msg.optString("url"), msg.optString("filename"),
                         msg.optString("mime"), msg.optString("referrer"));
@@ -690,6 +820,21 @@ public final class GeckoEngine {
                 }
             };
 
+    private final Map<String, Long> recentDownloads = new ConcurrentHashMap<>();
+
+    /** external-response 与 downloads.onCreated 双路去重（10s 窗口）。 */
+    private boolean isDuplicateDownload(@Nullable String url) {
+        if (url == null || url.isEmpty()) return false;
+        long now = System.currentTimeMillis();
+        Long prev = recentDownloads.put(url, now);
+        boolean dup = prev != null && now - prev < 10000L;
+        if (dup) DiagLog.log("[download-gecko]", "dedup hit " + DiagLog.safeUrl(url));
+        if (recentDownloads.size() > 64) {
+            recentDownloads.entrySet().removeIf(e -> now - e.getValue() > 60000L);
+        }
+        return dup;
+    }
+
     private boolean isMainSession(@NonNull GeckoSession s) {
         long accountId = accountOf(s);
         return accountId >= 0 && sessions.get(accountId) == s;
@@ -708,8 +853,8 @@ public final class GeckoEngine {
 
                 @Override
                 public void onFullScreen(@NonNull GeckoSession s, boolean fullScreen) {
-                    DiagLog.log("[gecko]", "fullscreen=" + fullScreen);
-                    host.onGeckoFullScreen(fullScreen);
+                    DiagLog.log("[gecko]", "fullscreen acct=" + accountOf(s) + " on=" + fullScreen);
+                    if (accountOf(s) == currentAccountId) host.onGeckoFullScreen(fullScreen);
                 }
 
                 @Override
@@ -754,7 +899,7 @@ public final class GeckoEngine {
                         if (body != null) body.close();
                     } catch (Exception ignored) {
                     }
-                    if (uri != null) {
+                    if (uri != null && !isDuplicateDownload(uri)) {
                         host.onDownload(accountOf(s), uri, cd, mime, urls.get(accountOf(s)));
                     }
                 }
@@ -798,27 +943,55 @@ public final class GeckoEngine {
                 public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onFilePrompt(
                         @NonNull GeckoSession s,
                         @NonNull GeckoSession.PromptDelegate.FilePrompt prompt) {
+                    long accountId = accountOf(s);
+                    String mime = FileChooserHelper.resolveChooserMimeType(prompt.mimeTypes);
+                    DiagLog.log("[fileprompt]", "acct=" + accountId + " type=" + prompt.type
+                            + " capture=" + prompt.capture + " mime=" + mime
+                            + " accept=" + (prompt.mimeTypes != null
+                            ? String.join(",", prompt.mimeTypes) : "null"));
                     if (pendingFileResult != null) {
+                        DiagLog.log("[fileprompt]", "dismiss: previous prompt still pending");
                         return GeckoResult.fromValue(prompt.dismiss());
                     }
-                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                    intent.addCategory(Intent.CATEGORY_OPENABLE);
-                    intent.setType(FileChooserHelper.resolveChooserMimeType(prompt.mimeTypes));
-                    if (prompt.mimeTypes != null && prompt.mimeTypes.length > 0) {
-                        intent.putExtra(Intent.EXTRA_MIME_TYPES, prompt.mimeTypes);
+                    Intent intent;
+                    if (prompt.type != GeckoSession.PromptDelegate.FilePrompt.Type.SINGLE
+                            && prompt.type != GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE) {
+                        intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                    } else {
+                        // 与 WebView 版一致走 GET_CONTENT 聚合选择器。
+                        // 切勿把 prompt.mimeTypes 原样塞 EXTRA_MIME_TYPES：
+                        // accept 里常含 .pdf/.docx 等后缀而非 MIME，系统
+                        // 选择器会把文件全置灰（图二无法添加根因之一）。
+                        Intent content = new Intent(Intent.ACTION_GET_CONTENT);
+                        content.addCategory(Intent.CATEGORY_OPENABLE);
+                        content.setType(mime);
+                        content.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
+                                prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE);
+                        content.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        intent = Intent.createChooser(content, "选择文件");
                     }
-                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
-                            prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE);
                     GeckoResult<GeckoSession.PromptDelegate.PromptResponse> result = new GeckoResult<>();
                     pendingFileResult = result;
                     pendingFilePrompt = prompt;
                     try {
                         activity.startActivityForResult(intent, REQ_GECKO_FILE);
-                        DiagLog.log("[gecko]", "file-prompt type=" + prompt.type);
                     } catch (Exception e) {
-                        pendingFileResult = null;
-                        pendingFilePrompt = null;
-                        return GeckoResult.fromValue(prompt.dismiss());
+                        DiagLog.log("[fileprompt]", "chooser FAILED " + e.getClass().getSimpleName()
+                                + ", fallback OPEN_DOCUMENT");
+                        try {
+                            Intent doc = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                            doc.addCategory(Intent.CATEGORY_OPENABLE);
+                            doc.setType(mime);
+                            doc.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
+                                    prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE);
+                            doc.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            activity.startActivityForResult(doc, REQ_GECKO_FILE);
+                        } catch (Exception e2) {
+                            pendingFileResult = null;
+                            pendingFilePrompt = null;
+                            DiagLog.log("[fileprompt]", "fallback FAILED " + e2.getClass().getSimpleName());
+                            return GeckoResult.fromValue(prompt.dismiss());
+                        }
                     }
                     return result;
                 }
@@ -885,14 +1058,44 @@ public final class GeckoEngine {
                     boolean audioOk = !needAudio || ContextCompat.checkSelfPermission(
                             activity, android.Manifest.permission.RECORD_AUDIO)
                             == PackageManager.PERMISSION_GRANTED;
-                    DiagLog.log("[gecko]", "media-perm video=" + needVideo + "/" + videoOk
+                    String hostName = "";
+                    try { hostName = Uri.parse(uri).getHost(); } catch (Exception ignored) {}
+                    boolean trusted = hostName != null && (hostName.equals("muse.ai")
+                            || hostName.endsWith(".muse.ai") || hostName.equals("meta.ai")
+                            || hostName.endsWith(".meta.ai"));
+                    if (!trusted) {
+                        DiagLog.log("[voice-gecko]", "page-media REJECT untrusted origin="
+                                + DiagLog.safeUrl(uri));
+                        callback.reject();
+                        return;
+                    }
+                    DiagLog.log("[voice-gecko]", "page-media acct=" + accountOf(s)
+                            + " video=" + needVideo + "/" + videoOk
                             + " audio=" + needAudio + "/" + audioOk
                             + " uri=" + DiagLog.safeUrl(uri));
-                    if (videoOk && audioOk && (needVideo || needAudio)) {
-                        callback.grant(needVideo ? video[0] : null, needAudio ? audio[0] : null);
-                    } else {
+                    if (!needVideo && !needAudio) {
                         callback.reject();
+                        return;
                     }
+                    if (videoOk && audioOk) {
+                        callback.grant(needVideo ? video[0] : null, needAudio ? audio[0] : null);
+                        return;
+                    }
+                    // 缺 Android 权限时先申请再 grant（旧版直接 reject，
+                    // 首次通话必失败且不弹系统授权）。
+                    if (pendingMediaCallback != null) {
+                        callback.reject();
+                        return;
+                    }
+                    pendingMediaCallback = callback;
+                    pendingMediaVideo = video;
+                    pendingMediaAudio = audio;
+                    List<String> missing = new ArrayList<>();
+                    if (!videoOk) missing.add(android.Manifest.permission.CAMERA);
+                    if (!audioOk) missing.add(android.Manifest.permission.RECORD_AUDIO);
+                    ActivityCompat.requestPermissions(activity,
+                            missing.toArray(new String[0]), REQ_GECKO_MEDIA_PERM);
+                    DiagLog.log("[voice-gecko]", "page-media requesting " + String.join(",", missing));
                 }
             };
 
@@ -968,7 +1171,10 @@ public final class GeckoEngine {
         GeckoSession.PromptDelegate.FilePrompt prompt = pendingFilePrompt;
         pendingFileResult = null;
         pendingFilePrompt = null;
-        if (result == null || prompt == null) return true;
+        if (result == null || prompt == null) {
+            DiagLog.log("[fileprompt]", "result with no pending prompt code=" + resultCode);
+            return true;
+        }
         List<Uri> uris = new ArrayList<>();
         if (resultCode == Activity.RESULT_OK && data != null) {
             if (data.getData() != null) uris.add(data.getData());
@@ -980,20 +1186,114 @@ public final class GeckoEngine {
                 }
             }
         }
-        DiagLog.log("[gecko]", "file-prompt result count=" + uris.size());
+        DiagLog.log("[fileprompt]", "result code=" + resultCode + " count=" + uris.size());
         if (uris.isEmpty()) {
             if (!prompt.isComplete()) result.complete(prompt.dismiss());
-        } else if (uris.size() == 1) {
-            result.complete(prompt.confirm(activity.getApplicationContext(), uris.get(0)));
-        } else {
-            result.complete(prompt.confirm(activity.getApplicationContext(), uris.toArray(new Uri[0])));
+            return true;
         }
+        // Gecko 对 content://com.android.providers.* 等 Uri 支持不完整
+        // （选了文件却添加不上），先复制到应用缓存再以 file:// confirm，
+        // 保留原始文件名/后缀供页面识别类型。
+        ioExecutor.execute(() -> {
+            List<Uri> local = new ArrayList<>();
+            for (Uri u : uris) {
+                Uri copied = copyToUploadCache(u);
+                local.add(copied != null ? copied : u);
+            }
+            mainHandler.post(() -> {
+                if (prompt.isComplete()) {
+                    DiagLog.log("[fileprompt]", "prompt already complete, skip confirm");
+                    return;
+                }
+                try {
+                    if (local.size() == 1) {
+                        result.complete(prompt.confirm(activity.getApplicationContext(), local.get(0)));
+                    } else {
+                        result.complete(prompt.confirm(activity.getApplicationContext(),
+                                local.toArray(new Uri[0])));
+                    }
+                    DiagLog.log("[fileprompt]", "confirm count=" + local.size()
+                            + " scheme=" + local.get(0).getScheme());
+                } catch (Exception e) {
+                    DiagLog.log("[fileprompt]", "confirm FAILED " + e.getClass().getSimpleName()
+                            + ": " + DiagLog.sanitize(String.valueOf(e.getMessage())));
+                    try {
+                        result.complete(prompt.dismiss());
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        });
         return true;
+    }
+
+    /** 把选择器 Uri 复制到 cache/gecko-upload，返回 file:// Uri；失败回 null。 */
+    @Nullable
+    private Uri copyToUploadCache(@NonNull Uri src) {
+        if ("file".equals(src.getScheme())) return src;
+        ContentResolver resolver = activity.getContentResolver();
+        String name = null;
+        try (Cursor c = resolver.query(src, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) name = c.getString(idx);
+            }
+        } catch (Exception ignored) {
+        }
+        if (name == null || name.trim().isEmpty()) {
+            name = src.getLastPathSegment();
+        }
+        if (name == null || name.trim().isEmpty()) name = "upload.bin";
+        name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+        try {
+            File dir = new File(activity.getCacheDir(), "gecko-upload");
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            File out = new File(dir, System.currentTimeMillis() + "-" + name);
+            long total = 0L;
+            try (InputStream in = resolver.openInputStream(src);
+                 OutputStream os = new FileOutputStream(out)) {
+                if (in == null) return null;
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    os.write(buf, 0, n);
+                    total += n;
+                }
+            }
+            DiagLog.log("[fileprompt]", "copied name=" + name + " bytes=" + total);
+            return Uri.fromFile(out);
+        } catch (Exception e) {
+            DiagLog.log("[fileprompt]", "copy FAILED name=" + name + " "
+                    + e.getClass().getSimpleName());
+            return null;
+        }
     }
 
     public boolean onRequestPermissionsResult(int requestCode,
                                               @NonNull String[] permissions,
                                               @NonNull int[] grantResults) {
+        if (requestCode == REQ_GECKO_MEDIA_PERM) {
+            GeckoSession.PermissionDelegate.MediaCallback cb = pendingMediaCallback;
+            GeckoSession.PermissionDelegate.MediaSource[] v = pendingMediaVideo;
+            GeckoSession.PermissionDelegate.MediaSource[] a = pendingMediaAudio;
+            pendingMediaCallback = null;
+            pendingMediaVideo = null;
+            pendingMediaAudio = null;
+            if (cb == null) return true;
+            boolean needVideo = v != null && v.length > 0;
+            boolean needAudio = a != null && a.length > 0;
+            boolean videoOk = !needVideo || ContextCompat.checkSelfPermission(
+                    activity, android.Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED;
+            boolean audioOk = !needAudio || ContextCompat.checkSelfPermission(
+                    activity, android.Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+            DiagLog.log("[voice-gecko]", "page-media perm result videoOk=" + videoOk
+                    + " audioOk=" + audioOk);
+            if (videoOk && audioOk) cb.grant(needVideo ? v[0] : null, needAudio ? a[0] : null);
+            else cb.reject();
+            return true;
+        }
         if (requestCode != REQ_GECKO_ANDROID_PERM) return false;
         GeckoSession.PermissionDelegate.Callback callback = pendingAndroidPermCallback;
         pendingAndroidPermCallback = null;
