@@ -10,7 +10,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.4-isolated';
+  var VERSION = '1.5-isolated';
   if (window.__museTaskProbe && window.__museTaskProbe.version === VERSION) {
     return;
   }
@@ -144,6 +144,12 @@
   function wrapNetworkOnce() {
     if (window.__museTaskNetWrapped) return;
     window.__museTaskNetWrapped = true;
+    // gecko8 真机：隔离世界 window.fetch 只读，赋值抛
+    // '"fetch" is read-only'，旧版 start() 在此整体死（四账号
+    // control-FAILED）。网络 wrap 本就拦不到页面流，直接去掉，
+    // 只做 DOM 探针 + idle 探测；任何 hook 失败都不许拖死 start。
+    diagLog('stage=probe-netwrap skipped=isolated-fetch-readonly dom-only=true');
+    return;
 
     if (typeof window.fetch === 'function') {
       var origFetch = window.fetch;
@@ -241,7 +247,10 @@
       if (!isVisibleControl(b)) continue;
       var t = norm(b.textContent);
       var lbl = norm(b.getAttribute('aria-label') || b.getAttribute('title') || '');
+      var tid = norm(b.getAttribute('data-testid') || '');
       if ((t && RE_STOP_BTN.test(t)) || (lbl && RE_STOP_BTN.test(lbl))) return true;
+      if (/stop|停止/i.test(lbl) && lbl.length <= 24) return true;
+      if (/stop|cancel-generation/i.test(tid)) return true;
     }
     return false;
   }
@@ -431,8 +440,25 @@
     }
   }
 
+  var lastIdleSampleAt = 0;
   function idlePoll() {
     if (!running || taskActive) return;
+    // 选择器判读：30s 采一次可见按钮标签样本（截断），idle 一直
+    // 探不到时日志能看出停止按钮实际文案/aria-label 是什么。
+    if (Date.now() - lastIdleSampleAt >= 30000) {
+      lastIdleSampleAt = Date.now();
+      var samples = [];
+      try {
+        var bs = document.querySelectorAll('button, [role="button"]');
+        for (var i = 0; i < bs.length && samples.length < 8; i++) {
+          if (!isVisibleControl(bs[i])) continue;
+          var lab = norm(bs[i].getAttribute('aria-label') || bs[i].textContent || '');
+          if (lab) samples.push(lab.slice(0, 20));
+        }
+      } catch (e) {}
+      diagLog('stage=probe-idle samples=[' + samples.join('|') + ']'
+        + ' composer=' + !!document.querySelector('textarea,[contenteditable="true"]'));
+    }
     // 兜底有数据：任务在探针启动前已开始/发送点击没被捕获时，
     // 停止按钮可见即视为生成中，补一条 started，后续 poll 判完成。
     if (hasVisibleStopButton()) {
@@ -453,7 +479,9 @@
     if (running) { diagLog('stage=probe-start already-running'); return; }
     running = true;
     diagLog('stage=probe-start version=' + VERSION + ' world=isolated url=' + location.pathname);
-    wrapNetworkOnce();
+    try { wrapNetworkOnce(); } catch (e) {
+      diagLog('stage=probe-netwrap FAILED ' + (e && e.message) + ' continue=dom-only');
+    }
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('click', onClick, true);
     lastObservedUrl = window.location ? window.location.href : '';
