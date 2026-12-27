@@ -288,6 +288,9 @@ public class MainActivity extends AppCompatActivity {
                     captureAccountPreview(a.id, "realtime", false);
                 }
             }
+            DiagLog.log("[focus]", "capture-tick current=" + (store != null ? store.getCurrentId() : -1)
+                    + " engineCurrent=" + (geckoEngine != null ? geckoEngine.currentAccountId() : -1)
+                    + " source=capture accounts=" + liveAccounts);
             DiagLog.log("[realtime]", "timer tick #" + previewRealtimeTickCount
                     + " live=" + previewLiveEnabled
                     + " acct=" + (store != null ? store.getCurrentId() : -1)
@@ -1613,8 +1616,12 @@ public class MainActivity extends AppCompatActivity {
         darkTheme = dark;
         cachedThemedContext = null;
         store.setDarkTheme(dark);
-        AppCompatDelegate.setDefaultNightMode(
-                dark ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
+        // gecko21: 不再 setDefaultNightMode——它会触发 Activity 重建，
+        // onDestroy 销毁 engine 全部 session（日志 sessions 2/6->0/6
+        // 只重建当前账号，跳窗/映射错位源头之一）。原生 UI 本就由
+        // themedContext 手工刷色，不依赖 AppCompat 夜间模式重建。
+        DiagLog.log("[theme]", "set dark=" + dark + " appcompat-recreate=skipped"
+                + " sessions=" + (geckoEngine != null ? geckoEngine.sessionCount() : -1));
         // gecko13: 小窗预览图是旧主题下抓的页面截图，日间横屏会整排深色块
         // （竖屏无小窗故正常）。切换主题清预览缓存，当前账号延迟重抓。
         // gecko14: 世代号先 +1 并持久化，在途旧帧/旧文件全部作废；
@@ -4616,6 +4623,12 @@ public class MainActivity extends AppCompatActivity {
 
     /** 回收全部隐藏态非当前 WebView（保留当前账号页与所有账号的 Profile 登录数据），立即释放渲染进程内存 */
     private void evictInactiveWebViews(boolean respectRunningTasks) {
+        if (previewLiveEnabled) {
+            // gecko21: 实时小窗开时不回收 session（回收=全账号重建跳窗）
+            DiagLog.log("[switch]", "evict-inactive skipped source=trim live=on sessions="
+                    + (geckoEngine != null ? geckoEngine.sessionCount() : 0));
+            return;
+        }
         if (keepAllAlive) {
             DiagLog.log("[keepalive]", "intercept evictInactive sessions="
                     + (geckoEngine != null ? geckoEngine.sessionCount() : 0));
@@ -6795,9 +6808,11 @@ public class MainActivity extends AppCompatActivity {
         long evidenceAt = loginQuotaEvidenceAtMs.getOrDefault(acct.id, 0L);
         long evidenceAge = evidenceAt > 0
                 ? SystemClock.uptimeMillis() - evidenceAt : -1L;
-        boolean quotaFresh = evidenceAt > 0
-                && evidenceAge < LOGIN_QUOTA_EVIDENCE_TTL_MS
-                && (acct.weeklyPercentUsed >= 0 || acct.topupBalance >= 0);
+        // gecko21: 已有额度数据本身即登录证据（重启后证据时间 map 为空，
+        // Muse2/3 有周额却占位未登录）。真登出后额度探针失败且数据过期
+        // 由连续 false 阈值兜底翻转。
+        boolean quotaFresh = (acct.weeklyPercentUsed >= 0 || acct.topupBalance >= 0)
+                && (evidenceAt == 0 || evidenceAge < LOGIN_QUOTA_EVIDENCE_TTL_MS);
         if (quotaFresh) {
             loginFalseStreak.put(acct.id, 0);
             DiagLog.log("[login]", "acct=" + acct.id + " decision source=" + source
