@@ -1923,6 +1923,14 @@ public class MainActivity extends AppCompatActivity {
         int clamped = AutoApproveHelper.clampLevel(level);
         autoApproveLevel = clamped;
         store.setAutoApproveLevel(clamped);
+        if (geckoEngine != null) {
+            geckoEngine.setAutoApproveLevel(clamped);
+            if (clamped >= AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+                geckoEngine.ensureMaxAliveSessions(6);
+                if (webViews != null) webViews.setMaxAlive(6);
+                geckoEngine.keepAliveAllSessions("level-L3");
+            }
+        }
         refreshGlobalSettingsBadgeUi();
         String js = AutoApproveHelper.buildSyncScript(clamped);
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
@@ -2526,6 +2534,19 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @Override
+        public void pauseTimers() {
+            // 空 WebView 适配器：pauseTimers 只会暂停插件沙箱等真 WebView，
+            // 对 Gecko session 无效（旧 L3 空转根源）。Gecko 节流走 setActive。
+            DiagLog.log("[session]", "pauseTimers ignored (gecko handle) acct=" + accountId
+                    + " level=L" + autoApproveLevel);
+        }
+
+        @Override
+        public void resumeTimers() {
+            DiagLog.log("[session]", "resumeTimers ignored (gecko handle) acct=" + accountId);
+        }
+
+        @Override
         public void onResume() {
             if (geckoEngine != null) geckoEngine.setActive(accountId, true);
         }
@@ -2616,7 +2637,13 @@ public class MainActivity extends AppCompatActivity {
             }
         }, resolveWebViewCapacity());
         geckoEngine.ensureStarted();
-        DiagLog.log("[gecko]", "engine init (USE_GECKO)");
+        geckoEngine.setAutoApproveLevel(autoApproveLevel);
+        if (autoApproveLevel >= AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+            geckoEngine.ensureMaxAliveSessions(6);
+            if (webViews != null) webViews.setMaxAlive(6);
+        }
+        DiagLog.log("[chain]", "engine init (USE_GECKO) capacity=" + geckoEngine.maxAliveSessions()
+                + " autoApproveLevel=L" + autoApproveLevel);
     }
 
     private WebView getOrCreateGeckoHandle(final Account a, final String initialUrl,
@@ -2641,6 +2668,8 @@ public class MainActivity extends AppCompatActivity {
         boolean created = geckoEngine.activateAccount(a.id, targetUrl,
                 collectProtectedWebViewAccountIds(), show);
         if (!created && forceProxyReset) {
+            DiagLog.log("[switch]", "reload acct=" + a.id + " reason=forceProxyReset url="
+                    + DiagLog.safeUrl(targetUrl));
             geckoEngine.loadUri(a.id, targetUrl);
         }
         if (show) geckoEngine.view().bringToFront();
@@ -4009,6 +4038,9 @@ public class MainActivity extends AppCompatActivity {
         if (!isChangingConfigurations() && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND && !keepAlivePool) {
             scheduleDelayedEviction();
         }
+        if (geckoEngine != null && autoApproveLevel >= AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
+            geckoEngine.keepAliveAllSessions("onStop-L3");
+        }
         // 退到后台且无正在进行的语音通话/文件下载/L3 全后台保活/联合工作组保活时暂停 WebView 定时器，降低耗电
         if (currentWebView != null && !timersPaused
                 && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND
@@ -4079,16 +4111,24 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private int resolveWebViewCapacity() {
+        int cap = 2;
         try {
             ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
             if (am != null) {
                 ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
                 am.getMemoryInfo(mi);
-                return ResourcePolicy.recommendedWebViewCapacity(mi.totalMem, am.isLowRamDevice());
+                cap = ResourcePolicy.recommendedWebViewCapacity(mi.totalMem, am.isLowRamDevice());
+                // Gecko session 非当前账号 setActive(false) 节流，常驻成本低于
+                // WebView；下限 4 保证 4 账号来回切不驱逐不重载，8G+ 给 6。
+                if (USE_GECKO) {
+                    cap = Math.max(4, cap);
+                    if (!am.isLowRamDevice() && mi.totalMem >= 8L * 1024 * 1024 * 1024) cap = 6;
+                }
+                return cap;
             }
         } catch (Exception ignored) {
         }
-        return 2;
+        return USE_GECKO ? 4 : cap;
     }
 
     /** 回收全部隐藏态非当前 WebView（保留当前账号页与所有账号的 Profile 登录数据），立即释放渲染进程内存 */
@@ -5966,6 +6006,11 @@ public class MainActivity extends AppCompatActivity {
         if (a == null || a.hibernated) return false;
         Account previous = store.findById(store.getCurrentId());
         boolean existedBefore = webViews.get(a.id) != null;
+        DiagLog.log("[switch]", "switchTo acct=" + a.id + " existed=" + existedBefore
+                + " hasSession=" + (geckoEngine != null && geckoEngine.hasSession(a.id))
+                + " sessions=" + (geckoEngine != null ? geckoEngine.sessionCount() : -1)
+                + "/" + (geckoEngine != null ? geckoEngine.maxAliveSessions() : -1)
+                + " level=L" + autoApproveLevel);
         if (existedBefore) {
             ProxyHelper.applyForAccount(a.id, a.proxy);
         }
@@ -6021,8 +6066,12 @@ public class MainActivity extends AppCompatActivity {
         }
         // M4: LRU 驱逐超出上限的旧账号页面（当前激活工作组成员受保护不被驱逐）
         boolean markedEvicted = false;
+        // touchAndEvict 已移除条目，先 snapshot 才能拿到旧 handle 真正 destroy/close session
+        Map<Long, WebView> beforeEvict = webViews.snapshot();
         for (long evictedId : webViews.touchAndEvict(a.id, target, collectProtectedWebViewAccountIds())) {
-            WebView old = webViews.remove(evictedId);
+            WebView old = beforeEvict.get(evictedId);
+            DiagLog.log("[switch]", "handle-lru-evict acct=" + evictedId
+                    + " destroyed=" + (old != null) + " capacity=" + webViews.maxAlive());
             if (old != null) {
                 webLoaded.remove((int) evictedId);
                 destroyWebView(old);
