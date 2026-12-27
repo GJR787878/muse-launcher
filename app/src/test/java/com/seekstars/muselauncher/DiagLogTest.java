@@ -20,6 +20,15 @@ public class DiagLogTest {
     }
 
     @Test
+    public void noiseConsoleFiltersPermissionsPolicy() {
+        assertTrue(DiagLog.isNoiseConsole(
+                "Permissions-Policy header: Unrecognized feature: 'speaker'."));
+        assertTrue(DiagLog.isNoiseConsole("permissions policy violation: camera is not allowed"));
+        assertFalse(DiagLog.isNoiseConsole("WebSocket connection failed"));
+        assertFalse(DiagLog.isNoiseConsole(null));
+    }
+
+    @Test
     public void sanitizeStripsUrlQuery() {
         String out = DiagLog.sanitize("GET https://muse.ai/space/abc?code=secret123#frag failed");
         assertTrue(out.contains("https://muse.ai/space/abc"));
