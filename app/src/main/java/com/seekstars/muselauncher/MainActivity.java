@@ -238,19 +238,27 @@ public class MainActivity extends AppCompatActivity {
     private final Map<Long, Long> previewCacheGen = new ConcurrentHashMap<>();
     private final Map<Long, List<ImageView>> previewViews = new ConcurrentHashMap<>();
     private final Map<Long, List<TextView>> previewPlaceholders = new ConcurrentHashMap<>();
-    private long lastPreviewCaptureAtMs;
-    private boolean previewCaptureInFlight;
+    // gecko20: 抓帧状态按账号隔离（全账号实时），一个账号挂起不堵其他账号。
+    private final Map<Long, Long> previewLastCaptureAtMs = new ConcurrentHashMap<>();
+    private final Map<Long, Boolean> previewCaptureInFlightMap = new ConcurrentHashMap<>();
     // gecko19: capturePixels 无完成超时，一次挂起会让 inFlight 永久为真、
     // 实时定时器每 tick 都 skip——表现为开关开但小窗永不刷新。加序号+看门狗。
-    private long previewCaptureSeq;
-    private long previewCaptureStartedAtMs;
+    private final Map<Long, Long> previewCaptureSeqMap = new ConcurrentHashMap<>();
+    private final Map<Long, Long> previewCaptureStartedAtMap = new ConcurrentHashMap<>();
+    // gecko20 login 粘性：额度证据时间 + 连续未登录判定计数。
+    // 日志实证每轮 cookie/dom 全失败 prev=false，只有 quota-evidence
+    // 设 true，下一轮 DOM false 又翻回——状态每轮重置抖动。
+    private final Map<Long, Long> loginQuotaEvidenceAtMs = new ConcurrentHashMap<>();
+    private final Map<Long, Integer> loginFalseStreak = new ConcurrentHashMap<>();
+    private static final long LOGIN_QUOTA_EVIDENCE_TTL_MS = 30L * 60L * 1000L;
+    private static final int LOGIN_FALSE_FLIP_THRESHOLD = 3;
     private static final long PREVIEW_CAPTURE_TIMEOUT_MS = 3_500L;
     private long previewRealtimeTickCount;
     // gecko16/17: 左栏小窗实时刷新，左上角闪电开关控制（持久化，默认开）。
     // 开=持续 1s 高频抓帧不考虑耗电：竖屏/抽屉遮挡/退后台都不停表
     // （无小窗时只更新缓存不显示）；关=停定时只留静态帧。
-    // capturePixels 只能抓当前可见 session，故实时只更新当前账号；
-    // 后台账号靠切走前抓帧（before-switch），切回后定时器立即补抓。
+    // gecko20: 当前账号 capturePixels，后台账号 captureTab/隐藏 view，
+    // 全部已开账号每秒实时。
     // 帧签名不变不更新 UI/不写盘；主题世代校验（gecko14）保留。
     private static final long PREVIEW_REALTIME_INTERVAL_MS = 1_000L;
     private static final long PREVIEW_SAVE_MIN_INTERVAL_MS = 15_000L;
@@ -270,13 +278,23 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             previewRealtimeTickCount++;
+            // gecko20: 全部已开账号每秒实时（当前 capturePixels，
+            // 后台 captureTab/隐藏 view），不再只刷点击的那个窗口。
+            int liveAccounts = 0;
+            if (store != null && geckoEngine != null) {
+                for (Account a : store.all()) {
+                    if (a.hibernated || !geckoEngine.hasSession(a.id)) continue;
+                    liveAccounts++;
+                    captureAccountPreview(a.id, "realtime", false);
+                }
+            }
             DiagLog.log("[realtime]", "timer tick #" + previewRealtimeTickCount
                     + " live=" + previewLiveEnabled
                     + " acct=" + (store != null ? store.getCurrentId() : -1)
+                    + " accounts=" + liveAccounts
                     + " previewMode=" + railPreviewMode
-                    + " inFlight=" + previewCaptureInFlight
-                    + " themeGen=" + previewThemeGen);
-            captureCurrentPreview("realtime");
+                    + " themeGen=" + previewThemeGen
+                    + " state=" + previewAccountsState());
             previewHandler.postDelayed(this, PREVIEW_REALTIME_INTERVAL_MS);
         }
     };
@@ -6744,22 +6762,98 @@ public class MainActivity extends AppCompatActivity {
 
 
     private void applyLogged(Account acct, boolean logged) {
-        if (logged == acct.logged) return;
-        acct.logged = logged;
-        mainHandler.post(() -> {
-            if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
-                renderAccounts();
+        applyLogged(acct, logged, "unknown");
+    }
+
+    /**
+     * gecko20 login 状态保持+防抖。日志实证：每轮 cookie/dom 全失败，
+     * 只有 quota-evidence 设 logged=true，下一轮 DOM false 又翻回
+     * prev=false——额度有数据（周额 99%）却显示未登录。
+     * 规则：true 证据（cookie/dom/quota）立即生效并清计数；
+     * false 判定先看新鲜额度证据（30 分钟内额度 POST 成功）——
+     * 有则保持已登录不翻转；无额度证据时连续 3 轮 false 才翻转，
+     * 一次探测失败不抖动。真登出后额度探针不再成功，证据过期+
+     * 连续 false 最终会正确翻到未登录。
+     */
+    private void applyLogged(Account acct, boolean logged, String source) {
+        if (acct == null) return;
+        boolean prev = acct.logged;
+        if (logged) {
+            loginFalseStreak.put(acct.id, 0);
+            if (!prev) {
+                acct.logged = true;
+                DiagLog.log("[login]", "acct=" + acct.id + " decision source=" + source
+                        + " prev=false next=true streak=0");
+                mainHandler.post(() -> {
+                    if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
+                        renderAccounts();
+                    }
+                });
             }
-        });
+            return;
+        }
+        long evidenceAt = loginQuotaEvidenceAtMs.getOrDefault(acct.id, 0L);
+        long evidenceAge = evidenceAt > 0
+                ? SystemClock.uptimeMillis() - evidenceAt : -1L;
+        boolean quotaFresh = evidenceAt > 0
+                && evidenceAge < LOGIN_QUOTA_EVIDENCE_TTL_MS
+                && (acct.weeklyPercentUsed >= 0 || acct.topupBalance >= 0);
+        if (quotaFresh) {
+            loginFalseStreak.put(acct.id, 0);
+            DiagLog.log("[login]", "acct=" + acct.id + " decision source=" + source
+                    + " prev=" + prev + " next=true keep=quota-evidence"
+                    + " evidenceAgeMs=" + evidenceAge
+                    + " weeklyUsed=" + acct.weeklyPercentUsed
+                    + " topup=" + acct.topupBalance);
+            if (!prev) {
+                acct.logged = true;
+                mainHandler.post(() -> {
+                    if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
+                        renderAccounts();
+                    }
+                });
+            }
+            return;
+        }
+        int streak = loginFalseStreak.getOrDefault(acct.id, 0) + 1;
+        loginFalseStreak.put(acct.id, streak);
+        if (prev && streak < LOGIN_FALSE_FLIP_THRESHOLD) {
+            DiagLog.log("[login]", "acct=" + acct.id + " decision source=" + source
+                    + " prev=true next=true keep=debounce streak=" + streak
+                    + "/" + LOGIN_FALSE_FLIP_THRESHOLD
+                    + " evidenceAgeMs=" + evidenceAge);
+            return;
+        }
+        DiagLog.log("[login]", "acct=" + acct.id + " decision source=" + source
+                + " prev=" + prev + " next=false streak=" + streak
+                + " evidenceAgeMs=" + evidenceAge);
+        if (prev) {
+            acct.logged = false;
+            mainHandler.post(() -> {
+                if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
+                    renderAccounts();
+                }
+            });
+        }
+    }
+
+    /** 额度 POST 成功 = 已登录强证据：记时间并立即置已登录。 */
+    private void noteQuotaLoginEvidence(Account acct, String source) {
+        if (acct == null) return;
+        loginQuotaEvidenceAtMs.put(acct.id, SystemClock.uptimeMillis());
+        DiagLog.log("[login]", "acct=" + acct.id + " via=quota-evidence source="
+                + source + " logged=true weeklyUsed=" + acct.weeklyPercentUsed
+                + " topup=" + acct.topupBalance + " prev=" + acct.logged);
+        applyLogged(acct, true, "quota-evidence");
     }
 
     /** 登录 DOM 兜底探测：在该账号 session 隔离世界读页面信号。
      *  已登录：有输入框/导航且无登录按钮；未登录：登录路径或登录按钮。 */
     private void probeLoggedDom(Account acct) {
         if (geckoEngine == null || !geckoEngine.hasSession(acct.id)) {
+            // gecko20: 无 session 是探测不可用，不是未登录证据，不翻转
             DiagLog.log("[login]", "acct=" + acct.id + " via=dom skipped=no-session"
-                    + " prev=" + acct.logged);
-            applyLogged(acct, false);
+                    + " prev=" + acct.logged + " keep=prev");
             return;
         }
         String script = "(function(){try{"
@@ -6800,7 +6894,7 @@ public class MainActivity extends AppCompatActivity {
             }
             DiagLog.log("[login]", "acct=" + acct.id + " via=dom " + detail
                     + " logged=" + logged + " prev=" + acct.logged);
-            applyLogged(acct, logged);
+            applyLogged(acct, logged, "dom");
         });
     }
 
@@ -6839,7 +6933,7 @@ public class MainActivity extends AppCompatActivity {
                     DiagLog.log("[login]", "acct=" + acct.id + " via=cookie logged=" + logged
                             + " prev=" + acct.logged);
                     if (logged) {
-                        applyLogged(acct, true);
+                        applyLogged(acct, true, "cookie");
                     } else {
                         // cookie API 对 GeckoView contextId 的 store 映射不可靠
                         // （storeId 形态真机不符时查不到 hatch_sess），DOM 兜底：
@@ -7469,54 +7563,67 @@ public class MainActivity extends AppCompatActivity {
 
     /** @return 是否已发起抓帧（节流/在途跳过返回 false，供主题重抓重试判断） */
     private boolean captureCurrentPreview(String reason, boolean force) {
+        if (store == null) return false;
+        return captureAccountPreview(store.getCurrentId(), reason, force);
+    }
+
+    /** gecko20: 抓任意已开账号一帧并应用到其小窗（全账号实时）。 */
+    private boolean captureAccountPreview(final long acct, String reason, boolean force) {
         if (!USE_GECKO || geckoEngine == null || store == null) return false;
-        long acct = store.getCurrentId();
-        if (acct < 0) return false;
-        long now = SystemClock.uptimeMillis();
-        long minIntervalMs = "realtime".equals(reason) ? 800L : 2_000L;
-        // gecko19 看门狗：在途抓帧超 3.5s 未回调视为挂起，复位放行新抓帧，
-        // 旧帧回来时按序号丢弃，不再让一次挂起杀死整个实时链路。
-        if (previewCaptureInFlight
-                && now - previewCaptureStartedAtMs >= PREVIEW_CAPTURE_TIMEOUT_MS) {
-            DiagLog.log("[realtime]", "capture timeout-reset acct=" + acct
-                    + " reason=" + reason + " seq=" + previewCaptureSeq
-                    + " ageMs=" + (now - previewCaptureStartedAtMs));
-            previewCaptureInFlight = false;
-            previewCaptureSeq++;
-        }
-        if (previewCaptureInFlight || (!force && now - lastPreviewCaptureAtMs < minIntervalMs)) {
-            DiagLog.log("[realtime]", "capture skipped acct=" + acct + " reason=" + reason
-                    + " inFlight=" + previewCaptureInFlight
-                    + " sinceLastMs=" + (now - lastPreviewCaptureAtMs)
-                    + " minIntervalMs=" + minIntervalMs);
-            DiagLog.log("[preview]", "refresh skip reason=" + reason + " acct=" + acct
-                    + " inFlight=" + previewCaptureInFlight
-                    + " sinceLastMs=" + (now - lastPreviewCaptureAtMs)
-                    + " themeGen=" + previewThemeGen);
+        if (acct < 0 || !geckoEngine.hasSession(acct)) {
+            DiagLog.log("[realtime]", "capture skipped acct=" + acct
+                    + " reason=" + reason + " fail=no-session");
             return false;
         }
-        previewCaptureInFlight = true;
-        previewCaptureStartedAtMs = now;
-        lastPreviewCaptureAtMs = now;
+        long now = SystemClock.uptimeMillis();
+        long minIntervalMs = "realtime".equals(reason) ? 800L : 2_000L;
+        boolean inFlight = Boolean.TRUE.equals(previewCaptureInFlightMap.get(acct));
+        long startedAt = previewCaptureStartedAtMap.getOrDefault(acct, 0L);
+        long lastAt = previewLastCaptureAtMs.getOrDefault(acct, 0L);
+        long seqNow = previewCaptureSeqMap.getOrDefault(acct, 0L);
+        // gecko19 看门狗：在途抓帧超 3.5s 未回调视为挂起，复位放行新抓帧，
+        // 旧帧回来时按序号丢弃，不再让一次挂起杀死整个实时链路。
+        if (inFlight && now - startedAt >= PREVIEW_CAPTURE_TIMEOUT_MS) {
+            DiagLog.log("[realtime]", "capture timeout-reset acct=" + acct
+                    + " reason=" + reason + " seq=" + seqNow
+                    + " ageMs=" + (now - startedAt));
+            inFlight = false;
+            seqNow++;
+            previewCaptureSeqMap.put(acct, seqNow);
+        }
+        if (inFlight || (!force && now - lastAt < minIntervalMs)) {
+            DiagLog.log("[realtime]", "capture skipped acct=" + acct + " reason=" + reason
+                    + " inFlight=" + inFlight
+                    + " sinceLastMs=" + (now - lastAt)
+                    + " minIntervalMs=" + minIntervalMs);
+            return false;
+        }
+        previewCaptureInFlightMap.put(acct, true);
+        previewCaptureStartedAtMap.put(acct, now);
+        previewLastCaptureAtMs.put(acct, now);
         final long frameGen = previewThemeGen;
-        final long seq = ++previewCaptureSeq;
+        final long seq = seqNow + 1;
+        previewCaptureSeqMap.put(acct, seq);
+        final long captureStartedAt = now;
         DiagLog.log("[realtime]", "capture start acct=" + acct + " reason=" + reason
                 + " seq=" + seq + " live=" + previewLiveEnabled
                 + " previewMode=" + railPreviewMode + " themeGen=" + frameGen
                 + " accounts=" + previewAccountsState());
-        geckoEngine.captureCurrentPreview(bmp -> previewHandler.post(() -> {
-            if (seq != previewCaptureSeq) {
+        geckoEngine.captureAccountPreview(acct, bmp -> previewHandler.post(() -> {
+            if (seq != previewCaptureSeqMap.getOrDefault(acct, -1L)) {
                 DiagLog.log("[realtime]", "capture late-discard acct=" + acct
-                        + " seq=" + seq + " currentSeq=" + previewCaptureSeq);
+                        + " seq=" + seq + " currentSeq="
+                        + previewCaptureSeqMap.get(acct));
                 return;
             }
-            previewCaptureInFlight = false;
+            previewCaptureInFlightMap.put(acct, false);
             DiagLog.log("[realtime]", "capture ok acct=" + acct + " seq=" + seq
                     + " size=" + bmp.getWidth() + "x" + bmp.getHeight()
-                    + " costMs=" + (SystemClock.uptimeMillis() - previewCaptureStartedAtMs));
-            // gecko14: 抓帧期间切了主题或切了账号，这帧已不是当前
-            // 主题/账号的画面，丢弃不显示不回写，防止旧主题残留。
-            if (frameGen != previewThemeGen || store.getCurrentId() != acct) {
+                    + " costMs=" + (SystemClock.uptimeMillis() - captureStartedAt)
+                    + " current=" + (store.getCurrentId() == acct));
+            // gecko14: 抓帧期间切了主题，这帧已不是当前主题画面，
+            // 丢弃不显示不回写。gecko20 后台账号帧不因非当前丢弃。
+            if (frameGen != previewThemeGen) {
                 DiagLog.log("[preview]", "discard stale-frame acct=" + acct
                         + " frameGen=" + frameGen + " themeGen=" + previewThemeGen
                         + " currentAcct=" + store.getCurrentId() + " reason=" + reason);
@@ -7627,12 +7734,12 @@ public class MainActivity extends AppCompatActivity {
                         + e.getClass().getSimpleName());
             }
         }), fail -> previewHandler.post(() -> {
-            if (seq != previewCaptureSeq) {
+            if (seq != previewCaptureSeqMap.getOrDefault(acct, -1L)) {
                 DiagLog.log("[realtime]", "capture late-fail-discard acct=" + acct
                         + " seq=" + seq + " fail=" + fail);
                 return;
             }
-            previewCaptureInFlight = false;
+            previewCaptureInFlightMap.put(acct, false);
             DiagLog.log("[realtime]", "capture fail acct=" + acct + " seq=" + seq
                     + " reason=" + reason + " fail=" + fail);
             DiagLog.log("[preview]", "capture-fail acct=" + acct + " reason=" + reason
@@ -12663,10 +12770,10 @@ public class MainActivity extends AppCompatActivity {
         // 额度 POST 成功本身是已登录证据：与 logged 判定打通，
         // 修正 cookie/DOM 探测误判的未登录。
         boolean quotaEvidence = snap.weeklyPercentUsed >= 0 || snap.topupBalance >= 0;
-        if (quotaEvidence && acct != null && !acct.logged) {
-            DiagLog.log("[login]", "acct=" + accountId + " via=quota-evidence logged=true");
-            acct.logged = true;
-            changed = true;
+        if (quotaEvidence && acct != null) {
+            boolean wasLogged = acct.logged;
+            noteQuotaLoginEvidence(acct, "standalone");
+            if (!wasLogged) changed = true;
         }
         DiagLog.log("[quota]", "stage=render acct=" + accountId + " mode=standalone"
                 + " pct=" + snap.weeklyPercentUsed + " topup=" + snap.topupBalance
@@ -13742,9 +13849,8 @@ public class MainActivity extends AppCompatActivity {
                     ev.weeklyResetAtMs, ev.topupBalance, ev.topupLabel);
             Account quotaAcct = store != null ? store.findById(accountId) : null;
             if ((ev.weeklyPercentUsed >= 0 || ev.topupBalance >= 0)
-                    && quotaAcct != null && !quotaAcct.logged) {
-                DiagLog.log("[login]", "acct=" + accountId + " via=quota-evidence(pool) logged=true");
-                quotaAcct.logged = true;
+                    && quotaAcct != null) {
+                noteQuotaLoginEvidence(quotaAcct, "pool");
             }
             DiagLog.log("[quota]", "stage=render acct=" + accountId + " mode=pool"
                     + " pct=" + ev.weeklyPercentUsed + " topup=" + ev.topupBalance
