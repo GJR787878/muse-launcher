@@ -2425,6 +2425,9 @@ public class MainActivity extends AppCompatActivity {
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(true);
         s.setAllowContentAccess(true);
+        // [fix] diag6: worker/解码链可能依赖 file 访问（blob worker 不需要，
+        // 但 file:// 子资源/worker 脚本需要）；不开启 universal access，避免任意跨源读文件
+        s.setAllowFileAccessFromFileURLs(true);
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW); // [fix] diag4 云控跨站资源
@@ -2453,7 +2456,9 @@ public class MainActivity extends AppCompatActivity {
                 + " dom_storage=" + s.getDomStorageEnabled()
                 
                 + " mixed_content=" + s.getMixedContentMode()
-                );
+                + " allow_file=" + s.getAllowFileAccess()
+                + " allow_content=" + s.getAllowContentAccess()
+                + " allow_file_from_file=" + s.getAllowFileAccessFromFileURLs());
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
@@ -2926,6 +2931,7 @@ public class MainActivity extends AppCompatActivity {
         cs.setDatabaseEnabled(ps.getDatabaseEnabled());
         cs.setAllowFileAccess(ps.getAllowFileAccess());
         cs.setAllowContentAccess(ps.getAllowContentAccess());
+        cs.setAllowFileAccessFromFileURLs(ps.getAllowFileAccessFromFileURLs());
         cs.setUseWideViewPort(ps.getUseWideViewPort());
         cs.setLoadWithOverviewMode(ps.getLoadWithOverviewMode());
         cs.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
@@ -2963,7 +2969,10 @@ public class MainActivity extends AppCompatActivity {
                 + " layer_type=" + child.getLayerType()
                 + " dom_storage=" + cs.getDomStorageEnabled()
                 
-                + " mixed_content=" + cs.getMixedContentMode());
+                + " mixed_content=" + cs.getMixedContentMode()
+                + " allow_file=" + cs.getAllowFileAccess()
+                + " allow_content=" + cs.getAllowContentAccess()
+                + " allow_file_from_file=" + cs.getAllowFileAccessFromFileURLs());
         transientPopups.add(child);
         if (webContainer != null) webContainer.addView(child);
         child.requestFocus();
