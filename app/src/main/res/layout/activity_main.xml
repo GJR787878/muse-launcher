@@ -28,7 +28,7 @@
                 android:paddingTop="8dp"
                 android:paddingBottom="8dp">
 
-                <!-- 左上图标：小窗横排/旧栏竖排：展开/任务/共享 -->
+                <!-- 左上图标：小窗横排/旧栏竖排：展开/任务/共享/实时刷新 -->
                 <LinearLayout
                     android:id="@+id/railTopIcons"
                     android:layout_width="match_parent"
@@ -115,6 +115,21 @@
                         android:textSize="9.5sp"
                         android:textStyle="bold"
                         android:visibility="gone" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:layout_width="48dp"
+                    android:layout_height="48dp">
+
+                    <ImageButton
+                        android:id="@+id/btnRailLive"
+                        android:layout_width="40dp"
+                        android:layout_height="40dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/bg_blue_btn"
+                        android:contentDescription="@string/cd_live_preview_on"
+                        android:src="@drawable/ic_live_refresh"
+                        app:tint="#FFFFFF" />
                 </FrameLayout>
 
                 </LinearLayout>
