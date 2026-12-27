@@ -28,7 +28,7 @@ public class AutoApproveHelperTest {
         assertTrue(fg.contains("onMutations"));
         assertTrue(fg.contains("RE_APPROVAL_ARIA"));
         assertTrue(fg.contains("RE_RECORD_ARIA"));
-        assertTrue(fg.contains("2.7-launcher"));
+        assertTrue(fg.contains("2.8-launcher"));
         assertTrue(fg.contains("RPC_TRANSPORT_WAKE_MS"));
         assertTrue(fg.contains("ensureLiveConnection"));
         assertTrue(fg.contains("pollRpcPeerApprovals"));
