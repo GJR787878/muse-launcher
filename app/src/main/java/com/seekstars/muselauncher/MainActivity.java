@@ -2453,7 +2453,7 @@ public class MainActivity extends AppCompatActivity {
                 + " dom_storage=" + s.getDomStorageEnabled()
                 
                 + " mixed_content=" + s.getMixedContentMode()
-                + " multiple_windows=" + s.getSupportMultipleWindows());
+                );
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
