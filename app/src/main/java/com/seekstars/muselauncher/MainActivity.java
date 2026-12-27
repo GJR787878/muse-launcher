@@ -4094,6 +4094,10 @@ public class MainActivity extends AppCompatActivity {
         final String customTreeUri = store != null ? store.getDownloadTreeUri() : "";
         MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
                 url, contentDisposition, mimeType, null);
+        DiagLog.log("download", "[download] start acct=" + accountId
+                + " url=" + DiagLog.safeUrl(url) + " file=" + preview.fileName
+                + " mime=" + preview.mimeType + " rawMime=" + mimeType
+                + " cd=" + (contentDisposition != null && !contentDisposition.isEmpty()));
 
         // 1. data: URL 直接本地解码写入（优先用户配置目录，未配置走默认 MediaStore）
         if (url.regionMatches(true, 0, "data:", 0, 5)) {
@@ -4109,7 +4113,8 @@ public class MainActivity extends AppCompatActivity {
                             url, contentDisposition, payload.mimeType, null);
                     pending = MediaDownloadHelper.openPendingDownload(
                             getApplicationContext(), dest, customTreeUri);
-                    pending.out.write(payload.bytes);
+                    pending.setSourceUrl(url);
+                    pending.write(payload.bytes);
                     MediaDownloadHelper.SavedMedia saved = pending.commit();
                     runOnUiThread(() -> showDownloadSavedBanner(saved));
                 } catch (Exception e) {
@@ -4292,6 +4297,10 @@ public class MainActivity extends AppCompatActivity {
                     session.displayName = dest.fileName;
                     session.pending = MediaDownloadHelper.openPendingDownload(
                             getApplicationContext(), dest, session.customTreeUri);
+                    session.pending.setSourceUrl(session.url);
+                    DiagLog.log("download", "[download] webfetch-begin url="
+                            + DiagLog.safeUrl(session.url) + " file=" + dest.fileName
+                            + " mime=" + dest.mimeType + " length=" + length);
                     notifyDownloadProgressThrottled(session, true);
                 } catch (Exception e) {
                     activeWebDownloads.remove(token);
@@ -4315,7 +4324,7 @@ public class MainActivity extends AppCompatActivity {
                 if (session.cancelled || session.pending == null) return;
                 try {
                     byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
-                    session.pending.out.write(bytes);
+                    session.pending.write(bytes);
                     session.downloadedBytes += bytes.length;
                     notifyDownloadProgressThrottled(session, false);
                 } catch (Exception e) {
@@ -4354,7 +4363,9 @@ public class MainActivity extends AppCompatActivity {
                 } catch (Exception e) {
                     session.pending.abort();
                     session.pending = null;
-                    Log.w("MuseDownload", "commit failed: " + e.getMessage());
+                    Log.w("MuseDownload", "commit/verify failed: " + e.getMessage());
+                    DiagLog.log("download", "[download] commit-fail url=" + DiagLog.safeUrl(session.url)
+                            + " bytes=" + session.downloadedBytes + " error=" + e.getMessage());
                     runOnUiThread(() -> {
                         if (token.equals(bannerDownloadToken)) {
                             bannerDownloadToken = null;
@@ -4389,6 +4400,8 @@ public class MainActivity extends AppCompatActivity {
                 } else {
                     activeWebDownloads.remove(token);
                     Log.w("MuseDownload", "blob fetch failed: " + reason);
+                    DiagLog.log("download", "[download] blob-fail url=" + DiagLog.safeUrl(session.url)
+                            + " reason=" + reason);
                     runOnUiThread(() -> {
                         if (token.equals(bannerDownloadToken)) {
                             bannerDownloadToken = null;
@@ -4482,7 +4495,10 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-            dm.enqueue(req);
+            long dmId = dm.enqueue(req);
+            DiagLog.log("download", "[download] downloadmanager-enqueue id=" + dmId
+                    + " url=" + DiagLog.safeUrl(session.url) + " file=" + dest.fileName
+                    + " mime=" + dest.mimeType + " verify=none-system-managed");
             toast(getString(R.string.toast_download_fallback_dm, dest.fileName));
         } catch (Exception e) {
             Log.w("MuseDownload", "DownloadManager fallback failed: " + e.getMessage());
