@@ -39,6 +39,14 @@ public final class ThemeCookieHelper {
                 + "; Domain=.muse.ai; Path=/; Max-Age=31536000; SameSite=Lax; Secure";
     }
 
+    /** gecko18: 供扩展 cookies API 写入的 theme cookie 原始值（保留已有字段只改 mode）。 */
+    public static String buildThemeCookieValue(String existingCookies, boolean dark) {
+        JSONObject obj = parseExistingThemeJson(existingCookies);
+        try { obj.put("mode", dark ? "dark" : "light"); } catch (Exception ignored) {}
+        try { return URLEncoder.encode(obj.toString(), "UTF-8"); }
+        catch (UnsupportedEncodingException e) { return obj.toString(); }
+    }
+
     /** 清理可能存在的 host-only `theme` Cookie，避免与 Domain=.muse.ai 同名冲突 */
     public static String buildClearHostThemeCookieHeader() {
         return THEME_COOKIE_NAME + "=; Path=/; Max-Age=0; SameSite=Lax; Secure";
