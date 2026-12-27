@@ -56,6 +56,7 @@ public final class MergedPoolBridgeHelper {
         public long topupTotal = -1L;
         public String usageLabel = "";
         public String topupLabel = "";
+        public String actionId = "";
         public final List<HistoryEntry> historyItems = new ArrayList<>();
         public final List<MergedPoolStore.HandoffTurn> turns = new ArrayList<>();
         public final List<MergedPoolStore.ExtractedMediaPayload> media = new ArrayList<>();
@@ -917,6 +918,7 @@ public final class MergedPoolBridgeHelper {
             ev.topupTotal = root.optLong("topupTotal", -1L);
             ev.usageLabel = root.optString("usageLabel", "");
             ev.topupLabel = root.optString("topupLabel", "");
+            ev.actionId = root.optString("actionId", "");
             double rawPct = root.has("weeklyPercentUsed") ? root.optDouble("weeklyPercentUsed", -1.0) : -1.0;
             ev.weeklyPercentUsed = AccountProfileSyncHelper.normalizePercentUsed(rawPct, ev.usageLabel);
 
