@@ -163,4 +163,69 @@ public class MediaDownloadHelperTest {
         assertTrue(script.contains("isCancelled"));
         assertTrue(script.contains("getReader"));
     }
+
+    @Test
+    public void filenameParsing_charsetStarPlusAndQuotedSemicolon() {
+        // filename* 非 UTF-8 字符集 + lang 段
+        MediaDownloadHelper.Destination d1 = MediaDownloadHelper.resolveDestination(
+                "https://muse.ai/dl",
+                "attachment; filename*=ISO-8859-1'en'%E9tude.pdf",
+                "application/pdf", "Muse_test");
+        assertEquals("\u00e9tude.pdf", d1.fileName);
+        // '+' 是字面量不是空格
+        MediaDownloadHelper.Destination d2 = MediaDownloadHelper.resolveDestination(
+                "https://cdn.example.com/a+b%20c.zip?sig=x",
+                null, "application/zip", "Muse_test");
+        assertEquals("a+b c.zip", d2.fileName);
+        // 引号内分号与空格
+        MediaDownloadHelper.Destination d3 = MediaDownloadHelper.resolveDestination(
+                "https://muse.ai/dl",
+                "attachment; filename=\"my; report.pdf\"",
+                "application/pdf", "Muse_test");
+        assertEquals("my; report.pdf", d3.fileName);
+    }
+
+    @Test
+    public void extensionCorrection_mimeMismatchAndZipFamily() {
+        // 后缀与 MIME 不一致以 MIME 修正
+        MediaDownloadHelper.Destination d1 = MediaDownloadHelper.resolveDestination(
+                "https://muse.ai/dl",
+                "attachment; filename=\"photo.png\"",
+                "application/pdf", "Muse_test");
+        assertEquals("photo.pdf", d1.fileName);
+        // docx 服务端报 zip 保留后缀
+        MediaDownloadHelper.Destination d2 = MediaDownloadHelper.resolveDestination(
+                "https://muse.ai/dl",
+                "attachment; filename=\"report.docx\"",
+                "application/zip", "Muse_test");
+        assertEquals("report.docx", d2.fileName);
+        // apk MIME 兜底补后缀
+        MediaDownloadHelper.Destination d3 = MediaDownloadHelper.resolveDestination(
+                "https://muse.ai/dl", null,
+                "application/vnd.android.package-archive", "Muse_test");
+        assertEquals("Muse_test.apk", d3.fileName);
+        assertEquals(MediaDownloadHelper.Category.DOWNLOAD, d3.category);
+    }
+
+    @Test
+    public void magicDetection_andCorrectedName() {
+        assertEquals("zip", MediaDownloadHelper.detectMagicType(
+                new byte[]{0x50, 0x4B, 0x03, 0x04, 1, 2}, 6));
+        assertEquals("png", MediaDownloadHelper.detectMagicType(
+                new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A}, 6));
+        assertEquals("pdf", MediaDownloadHelper.detectMagicType(
+                "%PDF-1.7".getBytes(StandardCharsets.UTF_8), 8));
+        assertEquals("html", MediaDownloadHelper.detectMagicType(
+                "<!DOCTYPE html><html>".getBytes(StandardCharsets.UTF_8), 21));
+        assertEquals("mp4", MediaDownloadHelper.detectMagicType(
+                new byte[]{0, 0, 0, 24, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}, 12));
+        assertNull(MediaDownloadHelper.detectMagicType(new byte[]{1, 2, 3}, 3));
+        // zip 魔数保留 zip 家族后缀，其他不一致修正
+        assertEquals("app.apk", MediaDownloadHelper.correctedFileName("app.apk", "zip"));
+        assertEquals("photo.png", MediaDownloadHelper.correctedFileName("photo.jpg", "png"));
+        assertEquals("photo.jpeg", MediaDownloadHelper.correctedFileName("photo.jpeg", "jpg"));
+        assertEquals("file.pdf", MediaDownloadHelper.correctedFileName("file", "pdf"));
+        assertNull(MediaDownloadHelper.correctedFileName("file.pdf", null));
+        assertTrue(MediaDownloadHelper.isErrorPageType("html"));
+    }
 }
