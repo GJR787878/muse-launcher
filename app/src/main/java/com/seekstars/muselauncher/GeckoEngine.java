@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.provider.OpenableColumns;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -127,6 +128,7 @@ public final class GeckoEngine {
     private long currentAccountId = -1L;
     private int maxAliveSessions;
     private int autoApproveLevel = -1;
+    private boolean keepAllAlive;
     /** 池桥 seed 脚本下发的 fetchSubscription Next-Action 缓存（按账号），
      *  quota-control 下发时带给隔离世界探针，避免每轮重新发现。 */
     private final Map<Long, String> quotaCachedActionIds = new ConcurrentHashMap<>();
@@ -308,12 +310,18 @@ public final class GeckoEngine {
         sessions.put(accountId, s);
         if (show) showSession(s);
         // touchAndEvict 已把驱逐项移出注册表，先 snapshot 拿旧 session 才能真正 close
+        if (keepAllAlive) {
+            sessions.touchAndEvict(accountId, s, allSessionIdsProtected());
+            DiagLog.log("[keepalive]", "intercept lru-evict acct=" + accountId
+                    + " sessions=" + sessions.size() + "/" + maxAliveSessions);
+        } else {
         Map<Long, GeckoSession> beforeEvict = sessions.snapshot();
         for (long evictedId : sessions.touchAndEvict(accountId, s, protectedIds)) {
             GeckoSession old = beforeEvict.get(evictedId);
             DiagLog.log("[switch]", "lru-evict acct=" + evictedId + " closed=" + (old != null)
                     + " capacity=" + maxAliveSessions);
             if (old != null) closeSessionTree(evictedId, old);
+        }
         }
         DiagLog.log("[switch]", "new acct=" + accountId + " from=" + previousAccountId
                 + " show=" + show + " loadUri=yes sessions=" + sessions.size()
@@ -1374,6 +1382,11 @@ public final class GeckoEngine {
     }
 
     public void setActive(long accountId, boolean active) {
+        if (keepAllAlive && !active) {
+            DiagLog.log("[keepalive]", "intercept setActive=false acct=" + accountId
+                    + " sessions=" + sessions.size());
+            return;
+        }
         GeckoSession s = sessions.get(accountId);
         if (s != null) {
             s.setActive(active);
@@ -1407,13 +1420,71 @@ public final class GeckoEngine {
             en.getValue().setActive(true);
             n++;
         }
+        DiagLog.log("[keepalive]", "keepAliveAll reason=" + reason + " sessions=" + n
+                + " keepAllAlive=" + keepAllAlive);
         DiagLog.log("[session]", "keepAliveAll reason=" + reason + " sessions=" + n
                 + "/" + maxAliveSessions + " current=" + currentAccountId
                 + " level=L" + autoApproveLevel);
     }
 
+    private Set<Long> allSessionIdsProtected() {
+        return new java.util.HashSet<>(sessions.snapshot().keySet());
+    }
+
+    /** 强制保活开关：开则容量放开到账号数、全部 session active、不驱逐。 */
+    public void setKeepAllAlive(boolean enabled, int accountCount) {
+        keepAllAlive = enabled;
+        if (enabled) {
+            ensureMaxAliveSessions(Math.max(accountCount, sessions.size() + 1));
+            keepAliveAllSessions("keepalive-on");
+        }
+        DiagLog.log("[keepalive]", "toggle enabled=" + enabled + " sessions=" + sessions.size()
+                + "/" + maxAliveSessions + " accounts=" + accountCount);
+    }
+
+    public boolean isKeepAllAlive() {
+        return keepAllAlive;
+    }
+
     public GeckoView view() {
         return view;
+    }
+
+    /**
+     * 抓当前可见 session 一帧作账号小窗预览。官方 API GeckoView.capturePixels()
+     * （GeckoResult<Bitmap>，session 未就绪时异常完成）。只能抓当前显示的
+     * session，后台账号靠切走前抓帧缓存。不 loadUri/不 setActive，不引起重载休眠。
+     */
+    public void captureCurrentPreview(@NonNull Consumer<Bitmap> onOk,
+                                      @NonNull Consumer<String> onFail) {
+        long acct = currentAccountId;
+        if (acct < 0 || sessions.get(acct) == null) {
+            DiagLog.log("[preview]", "capture FAILED reason=no-current-session acct=" + acct);
+            onFail.accept("no-current-session");
+            return;
+        }
+        try {
+            view.capturePixels().accept(
+                    bmp -> {
+                        if (bmp == null || bmp.getWidth() <= 0 || bmp.getHeight() <= 0) {
+                            DiagLog.log("[preview]", "capture FAILED reason=empty-bitmap acct=" + acct);
+                            onFail.accept("empty-bitmap");
+                            return;
+                        }
+                        DiagLog.log("[preview]", "capture ok acct=" + acct
+                                + " size=" + bmp.getWidth() + "x" + bmp.getHeight());
+                        onOk.accept(bmp);
+                    },
+                    err -> {
+                        String reason = err != null ? err.getClass().getSimpleName() : "null";
+                        DiagLog.log("[preview]", "capture FAILED reason=" + reason + " acct=" + acct);
+                        onFail.accept(reason);
+                    });
+        } catch (Exception e) {
+            DiagLog.log("[preview]", "capture FAILED reason=" + e.getClass().getSimpleName()
+                    + " acct=" + acct);
+            onFail.accept(e.getClass().getSimpleName());
+        }
     }
 
     // ---------- Activity 转发 ----------
