@@ -20,6 +20,7 @@ public class AccountsStore {
     private static final String PREFS = "accounts";
     private static final String KEY_FULLSCREEN = "fullscreen";
     private static final String KEY_THEME = "theme_mode";
+    private static final String KEY_PREVIEW_THEME_GEN = "preview_theme_gen";
     private static final String KEY_DOWNLOAD_TREE_URI = "download_tree_uri";
     private static final String KEY_LAST_UPDATE_CHECK = "last_update_check_ms";
     private static final String KEY_SKIPPED_UPDATE_TAG = "skipped_update_tag";
@@ -27,6 +28,7 @@ public class AccountsStore {
     private static final String KEY_AUTO_APPROVE_LEVEL = "auto_approve_level";
     private static final String KEY_TASK_BOARD_ENABLED = "task_board_enabled";
     private static final String KEY_KEEP_ALL_ALIVE = "keep_all_alive";
+    private static final String KEY_PREVIEW_LIVE = "preview_live_enabled";
     private static final String KEY_SHARED_SPACE_ENABLED = "shared_space_enabled_v2";
     private static final String KEY_SHARED_AUTO_ARCHIVE = "shared_space_auto_archive";
     private static final String KEY_LANGUAGE = "app_language";
@@ -357,6 +359,16 @@ public class AccountsStore {
         prefs.putString(KEY_THEME, dark ? "dark" : "light");
     }
 
+    /** gecko14: 小窗预览帧的主题世代号，每次切日夜 +1 并持久化。
+     *  预览文件按世代命名，旧世代帧冷启动也不会被读回显示。 */
+    public long getPreviewThemeGen() {
+        return prefs.getLong(KEY_PREVIEW_THEME_GEN, 0L);
+    }
+
+    public void setPreviewThemeGen(long gen) {
+        prefs.putLong(KEY_PREVIEW_THEME_GEN, gen);
+    }
+
     /** 自定义下载目录（SAF Tree URI）；空串表示使用默认目录（相册 / Download/Muse） */
     public String getDownloadTreeUri() {
         String v = prefs.getString(KEY_DOWNLOAD_TREE_URI, "");
@@ -424,6 +436,16 @@ public class AccountsStore {
 
     public synchronized void setKeepAllAlive(boolean enabled) {
         prefs.putBoolean(KEY_KEEP_ALL_ALIVE, enabled);
+    }
+
+    /** 小窗实时刷新开关（左上角闪电图标，默认开延续 gecko16 行为）：
+     *  开则持续高频抓帧不考虑耗电，关则停定时只留静态帧。 */
+    public synchronized boolean isPreviewLiveEnabled() {
+        return prefs.getBoolean(KEY_PREVIEW_LIVE, true);
+    }
+
+    public synchronized void setPreviewLiveEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_PREVIEW_LIVE, enabled);
     }
 
     /** 本地共享区面板是否开启（联合工作组已覆盖绝大多数跨号接力场景，默认关闭以精简侧栏，可按需在全局设置开启） */
