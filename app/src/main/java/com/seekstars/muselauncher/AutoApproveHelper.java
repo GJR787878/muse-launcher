@@ -9,7 +9,7 @@ package com.seekstars.muselauncher;
  */
 public final class AutoApproveHelper {
 
-    public static final String SCRIPT_VERSION = "2.9-launcher";
+    public static final String SCRIPT_VERSION = "2.10-launcher";
 
     public static final int LEVEL_OFF = 0;
     public static final int LEVEL_FOREGROUND = 1;
@@ -57,7 +57,7 @@ public final class AutoApproveHelper {
         sb.append("(function () {\n");
         sb.append("  'use strict';\n");
         sb.append("\n");
-        sb.append("  var VERSION = '2.9-launcher';\n");
+        sb.append("  var VERSION = '2.10-launcher';\n");
         sb.append("  if (window.__museAutoApprove && window.__museAutoApprove.version === VERSION) {\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -465,7 +465,7 @@ public final class AutoApproveHelper {
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  var CONTROL_SEL = 'button, [role=\"button\"], [role=\"menuitem\"], [role=\"option\"], input[type=\"button\"], input[type=\"submit\"], [class*=\"btn\"], [class*=\"button\"], [aria-haspopup=\"menu\"]';\n");
-        sb.append("  var CONTAINER_SEL = '[role=\"dialog\"], [role=\"alertdialog\"], [role=\"menu\"], [role=\"listbox\"], [role=\"popover\"], [class*=\"modal\"], [class*=\"dialog\"], [class*=\"drawer\"], [class*=\"panel\"], [class*=\"popover\"], [class*=\"popup\"], [class*=\"menu\"], [class*=\"approval\"], [class*=\"permission\"], [class*=\"banner\"]';\n");
+        sb.append("  var CONTAINER_SEL = '[role=\"dialog\"], [role=\"alertdialog\"], [role=\"menu\"], [role=\"listbox\"], [role=\"popover\"], [role=\"complementary\"], aside, [class*=\"modal\"], [class*=\"dialog\"], [class*=\"drawer\"], [class*=\"panel\"], [class*=\"popover\"], [class*=\"popup\"], [class*=\"menu\"], [class*=\"approval\"], [class*=\"permission\"], [class*=\"banner\"], [class*=\"card\"], [class*=\"sheet\"], [class*=\"overlay\"], [class*=\"toast\"]';\n");
         sb.append("\n");
         sb.append("  function scanLeafCandidates(container, out) {\n");
         sb.append("    if (!container || !container.querySelectorAll) return;\n");
@@ -491,9 +491,10 @@ public final class AutoApproveHelper {
         sb.append("    for (var c = 0; c < containers.length; c++) {\n");
         sb.append("      scanLeafCandidates(containers[c], out);\n");
         sb.append("    }\n");
-        sb.append("    if (Date.now() < menuOpenUntil && root.body && root.body.children) {\n");
+        sb.append("    if (root.body && root.body.children) {\n");
         sb.append("      var bodyKids = root.body.children;\n");
-        sb.append("      for (var b = Math.max(0, bodyKids.length - 8); b < bodyKids.length; b++) {\n");
+        sb.append("      var tail = Date.now() < menuOpenUntil ? 8 : 4;\n");
+        sb.append("      for (var b = Math.max(0, bodyKids.length - tail); b < bodyKids.length; b++) {\n");
         sb.append("        scanLeafCandidates(bodyKids[b], out);\n");
         sb.append("      }\n");
         sb.append("    }\n");
@@ -1306,18 +1307,25 @@ public final class AutoApproveHelper {
         sb.append("  var scanCount = 0;\n");
         sb.append("  function scanDiagSummary(candidates) {\n");
         sb.append("    var rendered = 0, allow = 0, permanent = 0, reject = 0, review = 0, record = 0, hidden = 0;\n");
-        sb.append("    var samples = [];\n");
+        sb.append("    var samples = [], seenSample = {}, sampleChars = 0;\n");
         sb.append("    for (var i = 0; i < candidates.length; i++) {\n");
         sb.append("      var el = candidates[i]; var t = textOf(el);\n");
         sb.append("      var vis = false; try { vis = isRendered(el); } catch (e) {}\n");
-        sb.append("      if (vis) rendered++; else hidden++;\n");
-        sb.append("      if (isDirectAllowText(t) || isAllowOnceText(t)) { allow++; if (samples.length < 4) samples.push(t); }\n");
+        sb.append("      if (vis) {\n");
+        sb.append("        rendered++;\n");
+        sb.append("        var st = t || norm((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '');\n");
+        sb.append("        if (st && samples.length < 8 && !seenSample[st]) {\n");
+        sb.append("          var cut = st.slice(0, 20);\n");
+        sb.append("          if (sampleChars + cut.length <= 180) { seenSample[st] = 1; samples.push(cut); sampleChars += cut.length; }\n");
+        sb.append("        }\n");
+        sb.append("      } else hidden++;\n");
+        sb.append("      if (isDirectAllowText(t) || isAllowOnceText(t)) allow++;\n");
         sb.append("      if (isPermanentText(t)) permanent++;\n");
         sb.append("      if (isRejectText(t)) reject++;\n");
         sb.append("      if (REVIEW_TEXTS.indexOf(t) !== -1) review++;\n");
         sb.append("      try { if (isRecordContext(el)) record++; } catch (e) {}\n");
         sb.append("    }\n");
-        sb.append("    return 'rendered=' + rendered + ' hidden=' + hidden + ' allowText=' + allow + ' permanent=' + permanent + ' rejectText=' + reject + ' reviewText=' + review + ' recordCtx=' + record + ' samples=[' + samples.join('|') + ']';\n");
+        sb.append("    return { text: 'rendered=' + rendered + ' hidden=' + hidden + ' allowText=' + allow + ' permanent=' + permanent + ' rejectText=' + reject + ' reviewText=' + review + ' recordCtx=' + record + ' samples=[' + samples.join('|') + ']', sig: rendered + '/' + allow + '/' + permanent + '/' + reject + '/' + review };\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function scan() {\n");
@@ -1329,10 +1337,11 @@ public final class AutoApproveHelper {
         sb.append("      var candidates = allCandidates();\n");
         sb.append("      var p1 = findP1Targets(candidates);\n");
         sb.append("      scanCount++;\n");
-        sb.append("      var scanSig = 'cand=' + candidates.length + ' p1=' + p1.length;\n");
+        sb.append("      var summary = scanDiagSummary(candidates);\n");
+        sb.append("      var scanSig = 'cand=' + candidates.length + ' p1=' + p1.length + ' m=' + summary.sig;\n");
         sb.append("      if (scanSig !== lastScanSig || Date.now() - lastScanLogAt >= 30000) {\n");
         sb.append("        if (p1.length) diagLog('found-card p1 text=' + textOf(p1[0]).slice(0, 60));\n");
-        sb.append("        diagLog('scan#' + scanCount + ' ' + scanSig + ' ' + scanDiagSummary(candidates) + ' vis=' + document.visibilityState + ' bg=' + allowBackground + ' level=' + (window.__museAutoApproveLevel || '?'));\n");
+        sb.append("        diagLog('scan#' + scanCount + ' ' + scanSig + ' ' + summary.text + ' vis=' + document.visibilityState + ' bg=' + allowBackground + ' level=' + (window.__museAutoApproveLevel || '?'));\n");
         sb.append("        lastScanSig = scanSig; lastScanLogAt = Date.now();\n");
         sb.append("      }\n");
         sb.append("      if (p1.length) { attemptP1(p1[0]); return; }\n");
