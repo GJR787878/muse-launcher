@@ -376,31 +376,90 @@
     }
   } catch (e) { diag("download", "downloads listener FAILED " + e.message); }
 
-  // gecko20: 全账号实时小窗。content script 请求抓自己所在 tab，
-  // background 用 sender.tab.id 调 tabs.captureTab（可抓后台 tab，
-  // 不像 GeckoView.capturePixels 只能抓当前显示 session）。
-  // 失败把 error 原样回 content/native，再由 native 隐藏 GeckoView 兜底。
+  // gecko22: 全账号实时小窗只走 tabs.captureTab。content 请求自己所在
+  // tab，background 严格用 sender.tab.id 路由（不查 active tab、不激活
+  // tab、不挂 session）。manifest 已声明 tabs + <all_urls>；ImageDetails
+  // 用 Firefox 支持的 format/quality/rect/scale。带 rect+低 scale 首抓，
+  // 失败/超时逐级降参数重试；全失败回 content 生成明确标注的 DOM 预览，
+  // 绝不回退隐藏 GeckoView 轮换（gecko21 已证会抢 display 致跳窗）。
   try {
+    var captureErrText = function (e) {
+      return String(e && e.message || e || "unknown").slice(0, 180);
+    };
+    var captureWithTimeout = function (tabId, options, timeoutMs) {
+      return Promise.race([
+        browser.tabs.captureTab(tabId, options),
+        new Promise(function (_, reject) {
+          setTimeout(function () {
+            reject(new Error("captureTab-timeout-" + timeoutMs + "ms"));
+          }, timeoutMs);
+        })
+      ]);
+    };
+    var saneRect = function (r) {
+      if (!r) return null;
+      var x = Number(r.x), y = Number(r.y);
+      var w = Number(r.width), h = Number(r.height);
+      if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h)) return null;
+      w = Math.max(0, Math.min(4096, Math.round(w)));
+      h = Math.max(0, Math.min(4096, Math.round(h)));
+      if (w < 32 || h < 32) return null;
+      return { x: Math.max(0, Math.round(x)), y: Math.max(0, Math.round(y)),
+        width: w, height: h };
+    };
     browser.runtime.onMessage.addListener(function (msg, sender) {
       if (!msg || msg.type !== "capture-tab") return;
-      var tabId = sender && sender.tab ? sender.tab.id : -1;
-      diag("realtime", "[realtime] captureTab req tab=" + tabId);
+      var tabId = sender && sender.tab && typeof sender.tab.id === "number"
+        ? sender.tab.id : -1;
+      var rect = saneRect(msg.rect);
+      var started = Date.now();
+      diag("realtime", "[realtime] captureTab req tab=" + tabId +
+        " frame=" + (sender && typeof sender.frameId === "number" ? sender.frameId : -1) +
+        " rect=" + (rect ? rect.width + "x" + rect.height + "@" + rect.x + "," + rect.y : "none") +
+        " api=" + !!(browser.tabs && browser.tabs.captureTab));
       if (tabId < 0 || !browser.tabs || !browser.tabs.captureTab) {
-        return Promise.resolve({ ok: false, tabId: tabId,
-          error: "captureTab-unavailable tab=" + tabId });
+        return Promise.resolve({ ok: false, tabId: tabId, source: "captureTab",
+          attempts: 0, error: "captureTab-unavailable tab=" + tabId });
       }
-      return browser.tabs.captureTab(tabId,
-          { format: "jpeg", quality: 55 }).then(function (dataUrl) {
-        diag("realtime", "[realtime] captureTab ok tab=" + tabId +
-          " bytes~" + Math.round((dataUrl || "").length * 3 / 4));
-        return { ok: !!dataUrl, tabId: tabId, dataUrl: dataUrl || "",
-          error: dataUrl ? "" : "empty-dataUrl" };
-      }, function (e) {
-        var err = String(e && e.message || e).slice(0, 160);
-        diag("realtime", "[realtime] captureTab FAILED tab=" + tabId +
-          " error=" + err);
-        return { ok: false, tabId: tabId, error: err };
-      });
+      var attempts = [];
+      if (rect) attempts.push({ label: "rect-scale0.5",
+        options: { format: "jpeg", quality: 55, scale: 0.5, rect: rect },
+        timeoutMs: 1200 });
+      attempts.push({ label: "scale0.35",
+        options: { format: "jpeg", quality: 45, scale: 0.35 }, timeoutMs: 900 });
+      attempts.push({ label: "plain-jpeg",
+        options: { format: "jpeg", quality: 40 }, timeoutMs: 700 });
+      var errors = [];
+      var run = function (i) {
+        if (i >= attempts.length) {
+          var err = errors.join(" | ").slice(0, 320);
+          diag("realtime", "[realtime] captureTab FAILED tab=" + tabId +
+            " attempts=" + attempts.length + " costMs=" + (Date.now() - started) +
+            " error=" + err);
+          return { ok: false, tabId: tabId, source: "captureTab",
+            attempts: attempts.length, error: err || "captureTab-failed" };
+        }
+        var a = attempts[i];
+        return captureWithTimeout(tabId, a.options, a.timeoutMs).then(function (dataUrl) {
+          if (!dataUrl || typeof dataUrl !== "string" ||
+              dataUrl.indexOf("data:image/") !== 0) {
+            throw new Error("empty-or-invalid-dataUrl");
+          }
+          diag("realtime", "[realtime] captureTab ok tab=" + tabId +
+            " attempt=" + (i + 1) + "/" + attempts.length + " mode=" + a.label +
+            " bytes~" + Math.round(dataUrl.length * 3 / 4) +
+            " costMs=" + (Date.now() - started));
+          return { ok: true, tabId: tabId, source: "captureTab",
+            attempts: i + 1, dataUrl: dataUrl, error: "" };
+        }, function (e) {
+          var err = a.label + ":" + captureErrText(e);
+          errors.push(err);
+          diag("realtime", "[realtime] captureTab attempt-failed tab=" + tabId +
+            " attempt=" + (i + 1) + "/" + attempts.length + " error=" + err);
+          return run(i + 1);
+        });
+      };
+      return run(0);
     });
   } catch (e) { diag("realtime", "[realtime] captureTab install FAILED " + e.message); }
 
