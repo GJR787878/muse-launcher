@@ -198,6 +198,8 @@ public class MainActivity extends AppCompatActivity {
     private ImageButton btnThemeToggle;
     private ImageButton btnFullscreen;
     private ImageButton btnRailAdd;
+    private ImageButton btnRailLive;
+    private boolean previewLiveEnabled = true;
     private ImageButton btnDrawerThemeToggle;
     private ImageButton btnDrawerDiagExport;
     private ActivityResultLauncher<Intent> diagPermissionLauncher;
@@ -226,22 +228,162 @@ public class MainActivity extends AppCompatActivity {
     // GeckoView 内核（全功能适配）：默认启用，WebView 代码保留作回滚/插件沙箱
     private static final boolean USE_GECKO = true;
     private GeckoEngine geckoEngine;
-    // 账号小窗预览缓存：内存 + cacheDir/previews/<id>.jpg，抓帧只抓当前账号
+    // 账号小窗预览缓存：内存 + cacheDir/previews/<id>-g<themeGen>.jpg，抓帧只抓当前账号。
+    // gecko14: 每帧带主题世代号，切日夜世代 +1；旧世代帧一律丢弃，
+    // 不显示、不回写文件（gecko13 仅清缓存仍漏：异步清文件与立即重渲染
+    // 竞态会把旧文件读回内存，在途抓帧/异步保存也会在清缓存后回写旧帧）。
+    private volatile long previewThemeGen;
+    private volatile long previewThemeCaptureDoneGen = -1L;
     private final Map<Long, Bitmap> previewCache = new ConcurrentHashMap<>();
+    private final Map<Long, Long> previewCacheGen = new ConcurrentHashMap<>();
     private final Map<Long, List<ImageView>> previewViews = new ConcurrentHashMap<>();
     private final Map<Long, List<TextView>> previewPlaceholders = new ConcurrentHashMap<>();
     private long lastPreviewCaptureAtMs;
     private boolean previewCaptureInFlight;
+    // gecko16/17: 左栏小窗实时刷新，左上角闪电开关控制（持久化，默认开）。
+    // 开=持续 1s 高频抓帧不考虑耗电：竖屏/抽屉遮挡/退后台都不停表
+    // （无小窗时只更新缓存不显示）；关=停定时只留静态帧。
+    // capturePixels 只能抓当前可见 session，故实时只更新当前账号；
+    // 后台账号靠切走前抓帧（before-switch），切回后定时器立即补抓。
+    // 帧签名不变不更新 UI/不写盘；主题世代校验（gecko14）保留。
+    private static final long PREVIEW_REALTIME_INTERVAL_MS = 1_000L;
+    private static final long PREVIEW_SAVE_MIN_INTERVAL_MS = 15_000L;
+    private final Map<Long, Long> previewFrameSig = new ConcurrentHashMap<>();
+    private final Map<Long, Long> previewLastSaveAtMs = new ConcurrentHashMap<>();
+    private boolean previewRealtimeRunning;
     private final Handler previewHandler = new Handler(Looper.getMainLooper());
     private final Runnable previewRefreshRunnable = new Runnable() {
         @Override public void run() {
-            if (drawerLayout != null && drawerContent != null
-                    && drawerLayout.isDrawerOpen(drawerContent)) {
-                captureCurrentPreview("drawer-periodic");
-                previewHandler.postDelayed(this, 15_000L);
+            if (!previewRealtimeShouldRun()) {
+                previewRealtimeRunning = false;
+                DiagLog.log("[preview]", "refresh stop reason=live-off"
+                        + " live=" + previewLiveEnabled
+                        + " previewMode=" + railPreviewMode
+                        + " inBackground=" + inBackground
+                        + " drawerOpen=" + isDrawerOpenForPreview());
+                return;
             }
+            captureCurrentPreview("realtime");
+            previewHandler.postDelayed(this, PREVIEW_REALTIME_INTERVAL_MS);
         }
     };
+
+    private boolean isDrawerOpenForPreview() {
+        return drawerLayout != null && drawerContent != null
+                && drawerLayout.isDrawerOpen(drawerContent);
+    }
+
+    /** gecko17: 开关开就持续实时，不做省电停表——竖屏 compact、
+     *  抽屉遮挡、退后台都保持抓帧更新缓存（无小窗时不显示，
+     *  转回横屏即是最新帧）；开关关才停。 */
+    private boolean previewRealtimeShouldRun() {
+        return USE_GECKO && previewLiveEnabled
+                && !isFinishing() && !isDestroyed();
+    }
+
+    private void refreshLivePreviewButton() {
+        if (btnRailLive == null) return;
+        Context tc = themedContext();
+        btnRailLive.setBackground(ContextCompat.getDrawable(tc,
+                previewLiveEnabled ? R.drawable.bg_blue_btn : R.drawable.bg_rail_btn));
+        btnRailLive.setImageTintList(ColorStateList.valueOf(previewLiveEnabled
+                ? 0xFFFFFFFF
+                : ContextCompat.getColor(tc, R.color.icon_primary)));
+        btnRailLive.setAlpha(previewLiveEnabled ? 1f : 0.55f);
+        btnRailLive.setContentDescription(getString(previewLiveEnabled
+                ? R.string.cd_live_preview_on : R.string.cd_live_preview_off));
+    }
+
+    private void setPreviewLiveEnabled(boolean enabled, String reason) {
+        previewLiveEnabled = enabled;
+        if (store != null) store.setPreviewLiveEnabled(enabled);
+        refreshLivePreviewButton();
+        DiagLog.log("[preview]", "live-toggle enabled=" + enabled
+                + " reason=" + reason
+                + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS
+                + " previewMode=" + railPreviewMode
+                + " inBackground=" + inBackground
+                + " themeGen=" + previewThemeGen);
+        updatePreviewRealtime("live-toggle");
+    }
+
+    private void updatePreviewRealtime(String reason) {
+        if (previewRealtimeShouldRun()) {
+            boolean kick = "switch".equals(reason) || "drawer-closed".equals(reason)
+                    || "live-toggle".equals(reason) || "onResume".equals(reason);
+            if (!previewRealtimeRunning || kick) {
+                boolean wasRunning = previewRealtimeRunning;
+                previewRealtimeRunning = true;
+                previewHandler.removeCallbacks(previewRefreshRunnable);
+                previewHandler.postDelayed(previewRefreshRunnable, 600L);
+                DiagLog.log("[preview]", "refresh " + (wasRunning ? "kick" : "start")
+                        + " reason=" + reason
+                        + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS
+                        + " acct=" + (store != null ? store.getCurrentId() : -1)
+                        + " themeGen=" + previewThemeGen);
+            }
+        } else if (previewRealtimeRunning) {
+            previewRealtimeRunning = false;
+            previewHandler.removeCallbacks(previewRefreshRunnable);
+            DiagLog.log("[preview]", "refresh stop reason=" + reason
+                    + " live=" + previewLiveEnabled
+                    + " previewMode=" + railPreviewMode
+                    + " inBackground=" + inBackground
+                    + " drawerOpen=" + isDrawerOpenForPreview());
+        }
+    }
+
+    private void stopPreviewRealtime(String reason) {
+        stopPreviewRealtime(reason, false);
+    }
+
+    /** 开关开时 onPause/onStop 不停表（不考虑耗电）；仅 onDestroy 强停。 */
+    private void stopPreviewRealtime(String reason, boolean force) {
+        if (!force && previewLiveEnabled) {
+            DiagLog.log("[preview]", "live-toggle keep-running reason=" + reason
+                    + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS);
+            return;
+        }
+        if (previewRealtimeRunning) {
+            DiagLog.log("[preview]", "refresh stop reason=" + reason
+                    + " live=" + previewLiveEnabled);
+        }
+        previewRealtimeRunning = false;
+        previewHandler.removeCallbacks(previewRefreshRunnable);
+    }
+
+    /** 采样帧签名：16x16 网格像素哈希，够判断页面是否变化，开销可忽略。 */
+    private static long previewFrameSignature(Bitmap bmp) {
+        long h = 1469598103934665603L;
+        int w = bmp.getWidth(), ht = bmp.getHeight();
+        for (int gy = 0; gy < 16; gy++) {
+            int y = Math.min(ht - 1, (gy * ht) / 16);
+            for (int gx = 0; gx < 16; gx++) {
+                int x = Math.min(w - 1, (gx * w) / 16);
+                h ^= bmp.getPixel(x, y) & 0xffffffffL;
+                h *= 1099511628211L;
+            }
+        }
+        return h;
+    }
+
+    /** 16x16 采样判空帧：近全黑/透明才算空，正常深色页面有文字不会命中。 */
+    private static boolean isMostlyBlankFrame(Bitmap bmp) {
+        int w = bmp.getWidth(), ht = bmp.getHeight(), blank = 0;
+        for (int gy = 0; gy < 16; gy++) {
+            int y = Math.min(ht - 1, (gy * ht) / 16);
+            for (int gx = 0; gx < 16; gx++) {
+                int x = Math.min(w - 1, (gx * w) / 16);
+                int px = bmp.getPixel(x, y);
+                if ((px >>> 24) < 16
+                        || ((px >> 16) & 0xff) < 8
+                        && ((px >> 8) & 0xff) < 8
+                        && (px & 0xff) < 8) blank++;
+            }
+        }
+        return blank >= 250;
+    }
+
     private View emptyState;
     private TextView emptyTile;
     private TextView emptyTitle;
@@ -518,6 +660,7 @@ public class MainActivity extends AppCompatActivity {
         DiagLog.log("app", "onCreate diag build");
         store = new AccountsStore(this);
         darkTheme = store.isDarkTheme();
+        previewThemeGen = store.getPreviewThemeGen();
         AppCompatDelegate.setDefaultNightMode(
                 darkTheme ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
         LocaleHelper.applyLanguage(store.getLanguage());
@@ -555,6 +698,8 @@ public class MainActivity extends AppCompatActivity {
         btnThemeToggle = findViewById(R.id.btnThemeToggle);
         btnFullscreen = findViewById(R.id.btnFullscreen);
         btnRailAdd = findViewById(R.id.btnRailAdd);
+        btnRailLive = findViewById(R.id.btnRailLive);
+        previewLiveEnabled = store.isPreviewLiveEnabled();
         btnDrawerThemeToggle = findViewById(R.id.btnDrawerThemeToggle);
         btnDrawerDiagExport = findViewById(R.id.btnDrawerDiagExport);
         btnCollapse = findViewById(R.id.btnCollapse);
@@ -773,6 +918,10 @@ public class MainActivity extends AppCompatActivity {
             btnDrawerDiagExport.setOnClickListener(v -> exportDiagLog());
         }
         btnRailAdd.setOnClickListener(v -> addAccount());
+        if (btnRailLive != null) {
+            btnRailLive.setOnClickListener(v -> setPreviewLiveEnabled(!previewLiveEnabled, "button"));
+            refreshLivePreviewButton();
+        }
         btnAddAccount.setOnClickListener(v -> addAccount());
         if (btnKeepAlive != null) {
             btnKeepAlive.setOnClickListener(v -> setKeepAllAlive(!keepAllAlive, "button"));
@@ -830,13 +979,16 @@ public class MainActivity extends AppCompatActivity {
         }
         drawerLayout.addDrawerListener(new DrawerLayout.SimpleDrawerListener() {
             @Override
+            public void onDrawerClosed(@NonNull View drawerView) {
+                // 抽屉关闭左栏小窗重新可见：恢复实时刷新并尽快补一帧
+                if (drawerView == drawerContent) updatePreviewRealtime("drawer-closed");
+            }
+
+            @Override
             public void onDrawerOpened(@NonNull View drawerView) {
                 if (drawerView == drawerContent) {
-                    captureCurrentPreview("drawer-open");
-                    previewHandler.removeCallbacks(previewRefreshRunnable);
-                    previewHandler.postDelayed(previewRefreshRunnable, 15_000L);
-                    DiagLog.log("[preview]", "refresh periodic start intervalMs=15000 cached="
-                            + previewCache.size());
+                    // 抽屉遮挡左栏小窗，暂停实时抓帧省电；关闭时恢复
+                    updatePreviewRealtime("drawer-open");
                 }
                 if (drawerView == drawerContent) ensureTaskProbes("drawer-open");
                 if (drawerView == drawerContent && taskBoardEnabled && showingTaskTab && taskListDirty) {
@@ -1245,6 +1397,7 @@ public class MainActivity extends AppCompatActivity {
         cachedThemedContext = null;
         // 横竖屏/分屏切换时重算小窗栏宽并按新宽重排预览高度
         applyRailWidth();
+        updatePreviewRealtime("config-changed");
         // gecko13: 旋转不重 inflate，XML 静态背景/按钮色仍是旧配置解析值；
         // 只 renderAccounts 会出现横屏小窗栏与主区日夜不一致。整套原生主题重刷
         // （applyThemeToNativeUi 末尾已 renderAccounts）。
@@ -1318,15 +1471,71 @@ public class MainActivity extends AppCompatActivity {
     private void clearPreviewCacheForTheme() {
         int n = previewCache.size();
         previewCache.clear();
+        previewCacheGen.clear();
+        previewFrameSig.clear();
+        previewLastSaveAtMs.clear();
+        // 屏幕上已挂的旧帧立即撤下，换 themed 占位，不等重渲染
+        for (List<ImageView> imgs : previewViews.values()) {
+            for (ImageView img : imgs) img.setImageBitmap(null);
+        }
+        for (List<TextView> phs : previewPlaceholders.values()) {
+            for (TextView ph : phs) ph.setVisibility(View.VISIBLE);
+        }
+        // 文件按世代命名，旧世代文件即使还没删完也不会被读回；异步清理即可
+        final String keepSuffix = "-g" + previewThemeGen + ".jpg";
         new Thread(() -> {
             try {
                 java.io.File dir = new java.io.File(getCacheDir(), "previews");
                 java.io.File[] files = dir.listFiles();
-                if (files != null) for (java.io.File f : files) f.delete();
+                if (files != null) for (java.io.File f : files) {
+                    if (!f.getName().endsWith(keepSuffix)) f.delete();
+                }
             } catch (Exception ignored) {
             }
         }, "preview-clear").start();
-        DiagLog.log("[theme]", "preview-cache-cleared entries=" + n + " dark=" + darkTheme);
+        DiagLog.log("[theme]", "preview-cache-cleared entries=" + n + " dark=" + darkTheme
+                + " themeGen=" + previewThemeGen);
+    }
+
+    /** gecko14: 切主题后等页面 DOM 真正切到目标主题再抓帧，避免把
+     *  重绘前的旧主题帧缓存下来（残留白页/深色块）。多次重试，
+     *  始终不匹配则放弃本次抓帧，保留占位，绝不缓存旧主题帧。 */
+    private void scheduleThemePreviewCapture(final long gen) {
+        long[] delays = {1200L, 3000L, 5500L};
+        for (int i = 0; i < delays.length; i++) {
+            final int attempt = i + 1;
+            mainHandler.postDelayed(() -> {
+                if (gen != previewThemeGen || previewThemeCaptureDoneGen == gen) return;
+                if (store == null) return;
+                long acct = store.getCurrentId();
+                if (acct < 0 || geckoEngine == null) return;
+                String expected = darkTheme ? "dark" : "light";
+                geckoEngine.eval(acct,
+                        "(function(){var r=document.documentElement;"
+                                + "return r?(r.classList.contains('dark')?'dark'"
+                                + ":r.classList.contains('light')?'light':'none'):'none';})()",
+                        value -> {
+                            if (gen != previewThemeGen || previewThemeCaptureDoneGen == gen) return;
+                            String pageTheme = value == null ? ""
+                                    : value.replace("\"", "").trim();
+                            if (expected.equals(pageTheme)) {
+                                if (captureCurrentPreview("theme-change", true)) {
+                                    previewThemeCaptureDoneGen = gen;
+                                }
+                                DiagLog.log("[preview]", "theme-verify ok acct=" + acct
+                                        + " pageTheme=" + pageTheme + " themeGen=" + gen
+                                        + " attempt=" + attempt);
+                            } else {
+                                // 页面还没切过来：补发 DOM 主题同步，等下一轮重试
+                                syncThemeCookie(acct);
+                                DiagLog.log("[preview]", "theme-verify mismatch acct=" + acct
+                                        + " pageTheme=" + pageTheme + " expected=" + expected
+                                        + " themeGen=" + gen + " attempt=" + attempt
+                                        + (attempt >= 3 ? " give-up placeholder-kept" : " retry"));
+                            }
+                        });
+            }, delays[i]);
+        }
     }
 
     private void setDarkTheme(boolean dark, boolean showToast) {
@@ -1338,10 +1547,14 @@ public class MainActivity extends AppCompatActivity {
                 dark ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
         // gecko13: 小窗预览图是旧主题下抓的页面截图，日间横屏会整排深色块
         // （竖屏无小窗故正常）。切换主题清预览缓存，当前账号延迟重抓。
+        // gecko14: 世代号先 +1 并持久化，在途旧帧/旧文件全部作废；
+        // 重抓改为页面主题确认后再抓，不再固定延迟盲抓。
+        previewThemeGen++;
+        store.setPreviewThemeGen(previewThemeGen);
         clearPreviewCacheForTheme();
         applyThemeToNativeUi();
         syncThemeToAllWebViews();
-        mainHandler.postDelayed(() -> captureCurrentPreview("theme-change"), 1500L);
+        scheduleThemePreviewCapture(previewThemeGen);
         if (showToast) {
             toast(getString(dark ? R.string.toast_theme_dark : R.string.toast_theme_light));
         }
@@ -2285,6 +2498,7 @@ public class MainActivity extends AppCompatActivity {
             btnRailAdd.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_rail_add));
             btnRailAdd.setImageTintList(blueTint);
         }
+        refreshLivePreviewButton();
         if (btnDrawerThemeToggle != null) {
             btnDrawerThemeToggle.setImageResource(toggleIcon);
             btnDrawerThemeToggle.setContentDescription(toggleCd);
@@ -4143,6 +4357,7 @@ public class MainActivity extends AppCompatActivity {
             notifyThrottle.resetAccount(cur.id);
         }
         refreshGlobalSettingsBadgeUi();
+        updatePreviewRealtime("onResume");
         boolean longBackground = backgroundedAtMs > 0
                 && (SystemClock.uptimeMillis() - backgroundedAtMs) >= STALE_BACKGROUND_RESET_MS;
         boolean needNetworkRecovery = networkResetNeeded || longBackground;
@@ -4180,6 +4395,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
+        stopPreviewRealtime("onPause");
         boolean keepAlivePool = hasActiveNetworkPoolKeepAlive() || hasSystemNotificationsKeepAlive();
         if (currentWebView != null && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND && !keepAlivePool) {
             currentWebView.onPause();
@@ -4211,6 +4427,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onStop() {
         super.onStop();
         inBackground = true;
+        stopPreviewRealtime("onStop");
         backgroundedAtMs = SystemClock.uptimeMillis();
         boolean keepAlivePool = hasActiveNetworkPoolKeepAlive() || hasSystemNotificationsKeepAlive();
         if (keepAllAlive) {
@@ -4389,6 +4606,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        stopPreviewRealtime("onDestroy", true);
         if (geckoEngine != null) {
             geckoEngine.destroy();
             geckoEngine = null;
@@ -6268,6 +6486,8 @@ public class MainActivity extends AppCompatActivity {
         target.requestFocus();
         currentWebView = target;
         renderAccounts();
+        // 切到新账号后实时定时器抓新当前帧（后台账号此前靠 before-switch 缓存）
+        updatePreviewRealtime("switch");
         renderSharedSpace(false);
         refreshMergedPoolBar();
         syncWebViewPoolBridge(target, a.id);
@@ -6435,7 +6655,17 @@ public class MainActivity extends AppCompatActivity {
         }
         // 同步清理：头像图片文件 + 桌面上残留的快捷方式（置灰失效）
         previewCache.remove(id);
-        try { previewFile(id).delete(); } catch (Exception ignored) {}
+        previewCacheGen.remove(id);
+        previewFrameSig.remove(id);
+        previewLastSaveAtMs.remove(id);
+        try {
+            java.io.File dir = new java.io.File(getCacheDir(), "previews");
+            java.io.File[] files = dir.listFiles();
+            if (files != null) for (java.io.File f : files) {
+                String name = f.getName();
+                if (name.equals(id + ".jpg") || name.startsWith(id + "-g")) f.delete();
+            }
+        } catch (Exception ignored) {}
         AvatarStore.clear(this, id);
         ShortcutsHelper.disable(this, id);
         editId = -1;
@@ -7126,9 +7356,11 @@ public class MainActivity extends AppCompatActivity {
             img.setImageBitmap(bmp);
             placeholder.setVisibility(View.GONE);
             DiagLog.log("[preview]", "cache-hit acct=" + a.id + " size="
-                    + bmp.getWidth() + "x" + bmp.getHeight());
+                    + bmp.getWidth() + "x" + bmp.getHeight()
+                    + " themeGen=" + previewThemeGen);
         } else {
-            DiagLog.log("[preview]", "cache-miss acct=" + a.id + " alive=" + alive);
+            DiagLog.log("[preview]", "cache-miss acct=" + a.id + " alive=" + alive
+                    + " themeGen=" + previewThemeGen);
         }
         previewViews.computeIfAbsent(a.id, k -> new ArrayList<>()).add(img);
         previewPlaceholders.computeIfAbsent(a.id, k -> new ArrayList<>()).add(placeholder);
@@ -7137,13 +7369,23 @@ public class MainActivity extends AppCompatActivity {
 
     private Bitmap previewBitmapFor(long accountId) {
         Bitmap bmp = previewCache.get(accountId);
-        if (bmp != null && !bmp.isRecycled()) return bmp;
+        if (bmp != null && !bmp.isRecycled()) {
+            Long gen = previewCacheGen.get(accountId);
+            if (gen != null && gen == previewThemeGen) return bmp;
+            // 旧世代帧：丢弃不显示（占位 themed 顶上）
+            previewCache.remove(accountId);
+            previewCacheGen.remove(accountId);
+            DiagLog.log("[preview]", "discard stale-cache acct=" + accountId
+                    + " frameGen=" + gen + " themeGen=" + previewThemeGen);
+        }
         try {
+            // 只读当前世代文件；旧世代/旧版 <id>.jpg 永不读回
             java.io.File f = previewFile(accountId);
             if (f.isFile() && f.length() > 0) {
                 Bitmap loaded = BitmapFactory.decodeFile(f.getAbsolutePath());
                 if (loaded != null) {
                     previewCache.put(accountId, loaded);
+                    previewCacheGen.put(accountId, previewThemeGen);
                     return loaded;
                 }
             }
@@ -7153,50 +7395,120 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private java.io.File previewFile(long accountId) {
-        java.io.File dir = new java.io.File(getCacheDir(), "previews");
-        if (!dir.exists()) dir.mkdirs();
-        return new java.io.File(dir, accountId + ".jpg");
+        return previewFile(accountId, previewThemeGen);
     }
 
-    /** 抓当前账号预览并缓存（节流 3s，异步不阻塞切换/保活）。 */
+    private java.io.File previewFile(long accountId, long gen) {
+        java.io.File dir = new java.io.File(getCacheDir(), "previews");
+        if (!dir.exists()) dir.mkdirs();
+        return new java.io.File(dir, accountId + "-g" + gen + ".jpg");
+    }
+
+    /** 抓当前账号预览并缓存（节流 2s，异步不阻塞切换/保活/不重载）。 */
     private void captureCurrentPreview(String reason) {
-        if (!USE_GECKO || geckoEngine == null || store == null) return;
+        captureCurrentPreview(reason, false);
+    }
+
+    /** @return 是否已发起抓帧（节流/在途跳过返回 false，供主题重抓重试判断） */
+    private boolean captureCurrentPreview(String reason, boolean force) {
+        if (!USE_GECKO || geckoEngine == null || store == null) return false;
         long acct = store.getCurrentId();
-        if (acct < 0) return;
+        if (acct < 0) return false;
         long now = SystemClock.uptimeMillis();
-        if (previewCaptureInFlight || now - lastPreviewCaptureAtMs < 3_000L) {
-            DiagLog.log("[preview]", "capture skipped reason=" + reason + " acct=" + acct
-                    + " inFlight=" + previewCaptureInFlight);
-            return;
+        long minIntervalMs = "realtime".equals(reason) ? 800L : 2_000L;
+        if (previewCaptureInFlight || (!force && now - lastPreviewCaptureAtMs < minIntervalMs)) {
+            DiagLog.log("[preview]", "refresh skip reason=" + reason + " acct=" + acct
+                    + " inFlight=" + previewCaptureInFlight
+                    + " sinceLastMs=" + (now - lastPreviewCaptureAtMs)
+                    + " themeGen=" + previewThemeGen);
+            return false;
         }
         previewCaptureInFlight = true;
         lastPreviewCaptureAtMs = now;
+        final long frameGen = previewThemeGen;
         geckoEngine.captureCurrentPreview(bmp -> {
             previewCaptureInFlight = false;
+            // gecko14: 抓帧期间切了主题或切了账号，这帧已不是当前
+            // 主题/账号的画面，丢弃不显示不回写，防止旧主题残留。
+            if (frameGen != previewThemeGen || store.getCurrentId() != acct) {
+                DiagLog.log("[preview]", "discard stale-frame acct=" + acct
+                        + " frameGen=" + frameGen + " themeGen=" + previewThemeGen
+                        + " currentAcct=" + store.getCurrentId() + " reason=" + reason);
+                return;
+            }
             try {
+                // 退后台持续抓帧时 capturePixels 可能回黑/透明空帧，
+                // 不得覆盖已有预览（仅后台实时帧做此防护）。
+                if (inBackground && "realtime".equals(reason)
+                        && isMostlyBlankFrame(bmp)) {
+                    DiagLog.log("[preview]", "discard blank-frame acct=" + acct
+                            + " reason=" + reason + " themeGen=" + frameGen);
+                    return;
+                }
                 int targetW = 480;
                 Bitmap scaled = bmp;
                 if (bmp.getWidth() > targetW) {
                     int targetH = Math.max(1, bmp.getHeight() * targetW / bmp.getWidth());
                     scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true);
                 }
+                long sig = previewFrameSignature(scaled);
+                Long prevSig = previewFrameSig.get(acct);
+                boolean frameChanged = prevSig == null || prevSig != sig
+                        || previewCache.get(acct) == null;
+                previewFrameSig.put(acct, sig);
+                if (!frameChanged && "realtime".equals(reason)) {
+                    DiagLog.log("[preview]", "refresh unchanged acct=" + acct
+                            + " intervalMs=" + PREVIEW_REALTIME_INTERVAL_MS
+                            + " themeGen=" + frameGen);
+                    return;
+                }
                 previewCache.put(acct, scaled);
+                previewCacheGen.put(acct, frameGen);
+                long nowMs = SystemClock.uptimeMillis();
+                Long lastSave = previewLastSaveAtMs.get(acct);
+                boolean saveDue = lastSave == null
+                        || nowMs - lastSave >= PREVIEW_SAVE_MIN_INTERVAL_MS
+                        || !"realtime".equals(reason);
+                if (!saveDue) {
+                    DiagLog.log("[preview]", "refresh hit acct=" + acct
+                            + " changed=true save=throttled themeGen=" + frameGen);
+                } else {
+                    previewLastSaveAtMs.put(acct, nowMs);
+                }
                 final Bitmap toSave = scaled;
-                new Thread(() -> {
+                if (saveDue) new Thread(() -> {
+                    // 异步保存完成前又切了主题：不回写旧帧
+                    if (frameGen != previewThemeGen) {
+                        DiagLog.log("[preview]", "discard stale-save acct=" + acct
+                                + " frameGen=" + frameGen
+                                + " themeGen=" + previewThemeGen);
+                        return;
+                    }
+                    java.io.File file = previewFile(acct, frameGen);
                     try (java.io.FileOutputStream out =
-                                 new java.io.FileOutputStream(previewFile(acct))) {
+                                 new java.io.FileOutputStream(file)) {
                         toSave.compress(Bitmap.CompressFormat.JPEG, 72, out);
                     } catch (Exception e) {
                         DiagLog.log("[preview]", "save FAILED acct=" + acct + " "
                                 + e.getClass().getSimpleName());
+                        return;
+                    }
+                    if (frameGen != previewThemeGen) {
+                        // 写盘期间切了主题：删掉刚写的旧世代文件
+                        try { file.delete(); } catch (Exception ignored) {}
+                        DiagLog.log("[preview]", "discard stale-saved acct=" + acct
+                                + " frameGen=" + frameGen
+                                + " themeGen=" + previewThemeGen);
                     }
                 }, "preview-save").start();
                 List<ImageView> imgs = previewViews.get(acct);
                 if (imgs != null) for (ImageView img : imgs) img.setImageBitmap(scaled);
                 List<TextView> phs = previewPlaceholders.get(acct);
                 if (phs != null) for (TextView ph : phs) ph.setVisibility(View.GONE);
-                DiagLog.log("[preview]", "cached acct=" + acct + " reason=" + reason
-                        + " size=" + scaled.getWidth() + "x" + scaled.getHeight());
+                DiagLog.log("[preview]", "refresh hit acct=" + acct + " reason=" + reason
+                        + " changed=" + frameChanged
+                        + " size=" + scaled.getWidth() + "x" + scaled.getHeight()
+                        + " themeGen=" + frameGen);
             } catch (Exception e) {
                 DiagLog.log("[preview]", "cache FAILED acct=" + acct + " "
                         + e.getClass().getSimpleName());
@@ -7204,8 +7516,9 @@ public class MainActivity extends AppCompatActivity {
         }, fail -> {
             previewCaptureInFlight = false;
             DiagLog.log("[preview]", "capture-fail acct=" + acct + " reason=" + reason
-                    + " fail=" + fail);
+                    + " fail=" + fail + " themeGen=" + frameGen);
         });
+        return true;
     }
 
     private View makeDrawerRow(Context tc, Account a) {
