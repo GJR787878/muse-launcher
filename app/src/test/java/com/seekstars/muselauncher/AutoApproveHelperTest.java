@@ -38,8 +38,8 @@ public class AutoApproveHelperTest {
         assertTrue(fg.contains("RE_APPROVAL_ARIA"));
         assertTrue(fg.contains("RE_RECORD_ARIA"));
         // gecko3 隔离世界版：Java 生成脚本与 assets/diag-ext/autoapprove.js
-        // 同源，版本 2.9（launcher/isolated 后缀区分执行世界）。
-        assertEquals("2.9-launcher", AutoApproveHelper.SCRIPT_VERSION);
+        // 同源，版本 2.10（launcher/isolated 后缀区分执行世界）。
+        assertEquals("2.10-launcher", AutoApproveHelper.SCRIPT_VERSION);
         assertTrue(fg.contains(AutoApproveHelper.SCRIPT_VERSION));
         assertFalse(fg.contains("2.8-launcher"));
         // 幂等守卫：同版本已注入直接返回，旧版本先 stop 再装。
