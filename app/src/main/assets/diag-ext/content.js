@@ -504,6 +504,28 @@
         window.postMessage({ __muse: NONCE, type: "eval", id: -1,
           script: "window.__museCancelDownload&&window.__museCancelDownload(" +
             JSON.stringify(String(msg.token || "")) + ")" }, "*");
+      } else if (msg.type === "capture-preview") {
+        // gecko20: native 要本账号实时帧。经 runtime 请求 background
+        // captureTab(sender.tab)，结果经 native port 回传（dataUrl）。
+        var capId = msg.id;
+        diag("realtime", "[realtime] capture-preview req id=" + capId +
+          " top=" + (window === window.top));
+        try {
+          browser.runtime.sendMessage({ type: "capture-tab" }).then(function (r) {
+            send({ type: "capture-preview-result", id: capId,
+              ok: !!(r && r.ok), dataUrl: (r && r.dataUrl) || "",
+              error: (r && r.error) || "", tabId: r ? r.tabId : -1,
+              url: safeUrl(location.href) });
+          }, function (e) {
+            send({ type: "capture-preview-result", id: capId, ok: false,
+              dataUrl: "", error: String(e && e.message || e).slice(0, 160),
+              tabId: -1, url: safeUrl(location.href) });
+          });
+        } catch (e) {
+          send({ type: "capture-preview-result", id: capId, ok: false,
+            dataUrl: "", error: String(e && e.message || e).slice(0, 160),
+            tabId: -1, url: safeUrl(location.href) });
+        }
       } else if (msg.type === "ping") {
         send({ type: "pong", url: safeUrl(location.href), top: window === window.top });
       }
