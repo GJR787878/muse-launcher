@@ -25,8 +25,12 @@
     var list = [];
     if (msg.storeId) list.push(msg.storeId);
     if (msg.contextId) {
-      list.push("firefox-container-" + msg.contextId);
+      // GeckoView 实测 storeId 形态可能是 contextId 本身
+      // （acct-<id>），也可能是 firefox-container-<contextId>；
+      // 两个都试，以实际查到 cookie 的为准，不再枚举不到就
+      // 盲选首选候选（旧版查错 store 全显示未登录）。
       list.push(msg.contextId);
+      list.push("firefox-container-" + msg.contextId);
     }
     return list;
   }
@@ -50,33 +54,59 @@
       diag("cookies", msg.type + " acct=" + msg.accountId + " ctx=" + (msg.contextId || "-") +
         " store=" + (storeId || "default") + " stores=[" + storesStr + "]");
       if (msg.type === "cookies-get") {
-        var queries = [{ url: msg.url }];
-        try {
-          var host = new URL(msg.url).hostname;
+        // 全候选 store 扫描：枚举到的 store + 候选 store 逐个查，
+        // 命中 hatch_sess 或 cookie 最多的 store 胜出；每步打日志，
+        // 真机能看到枚举实测值与每 store 的 cookie 名。
+        var cands = storeCandidates(msg);
+        storeIds.forEach(function (id) {
+          if (cands.indexOf(id) < 0 && msg.contextId &&
+              id.indexOf(msg.contextId) >= 0) cands.push(id);
+        });
+        if (!cands.length) cands = [null];
+        var host = "";
+        try { host = new URL(msg.url).hostname; } catch (e) {}
+        var results = [], pendingStores = cands.length;
+        cands.forEach(function (sid) {
+          var queries = [{ url: msg.url }];
           if (host) queries.push({ domain: host });
-        } catch (e) {}
-        var merged = {}, order = [], pending = queries.length, lastErr = null;
-        queries.forEach(function (q) {
-          if (storeId) q.storeId = storeId;
-          browser.cookies.getAll(q).then(function (cookies) {
-            (cookies || []).forEach(function (c) {
-              var key = c.name + "|" + (c.domain || "") + "|" + (c.path || "");
-              if (!merged[key]) { merged[key] = c; order.push(key); }
+          var merged = {}, order = [], pending = queries.length, errMsg = "";
+          queries.forEach(function (q) {
+            if (sid) q.storeId = sid;
+            browser.cookies.getAll(q).then(function (cookies) {
+              (cookies || []).forEach(function (c) {
+                var key = c.name + "|" + (c.domain || "") + "|" + (c.path || "");
+                if (!merged[key]) { merged[key] = c; order.push(key); }
+              });
+              if (--pending === 0) finishStore();
+            }, function (e) {
+              errMsg = String(e && e.message || e).slice(0, 80);
+              if (--pending === 0) finishStore();
             });
-            if (--pending === 0) {
-              send({ type: "cookies-result", id: msg.id, ok: true,
-                cookies: order.map(function (k) { return merged[k]; }),
-                storeIdUsed: storeId || "default", stores: storesStr });
-            }
-          }, function (e) {
-            lastErr = e;
-            if (--pending === 0) {
-              var list = order.map(function (k) { return merged[k]; });
-              send({ type: "cookies-result", id: msg.id, ok: list.length > 0,
-                cookies: list, storeIdUsed: storeId || "default", stores: storesStr,
-                error: list.length ? "" : String(lastErr && lastErr.message || lastErr) });
-            }
           });
+          function finishStore() {
+            var list = order.map(function (k) { return merged[k]; });
+            var names = list.map(function (c) { return c.name; }).join(",");
+            diag("login", "[login] acct=" + msg.accountId + " ctx=" + (msg.contextId || "-")
+              + " store-try=" + (sid || "default") + " count=" + list.length
+              + " names=[" + names.slice(0, 160) + "]"
+              + " hatch=" + (names.indexOf("hatch_sess") >= 0)
+              + (errMsg ? " err=" + errMsg : ""));
+            results.push({ storeId: sid, cookies: list,
+              hatch: names.indexOf("hatch_sess") >= 0 });
+            if (--pendingStores === 0) {
+              results.sort(function (x, y) {
+                if (x.hatch !== y.hatch) return x.hatch ? -1 : 1;
+                return y.cookies.length - x.cookies.length;
+              });
+              var best = results[0] || { storeId: null, cookies: [] };
+              diag("login", "[login] acct=" + msg.accountId + " store-picked="
+                + (best.storeId || "default") + " stores-enum=[" + storesStr + "]"
+                + " hatch=" + !!best.hatch + " count=" + best.cookies.length);
+              send({ type: "cookies-result", id: msg.id, ok: true,
+                cookies: best.cookies,
+                storeIdUsed: best.storeId || "default", stores: storesStr });
+            }
+          }
         });
       } else if (msg.type === "cookies-set") {
         var list = msg.cookies || [];
