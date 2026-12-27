@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0-isolated';
+  var VERSION = '1.1-isolated';
   if (window.__museQuotaProbe && window.__museQuotaProbe.version === VERSION) return;
 
   var DEFAULT_SUB_ACT = '406cd44441421b58cea8309747129141947de9f499';
@@ -31,6 +31,16 @@
     } catch (e) {}
   }
   function actTag(id) { return id ? String(id).slice(0, 6) : 'none'; }
+  // content script 里 fetch 相对路径没有页面 base（真机报
+  // "/ is not a valid URL"），一律先拼成绝对 URL 再发。
+  function absUrl(path) {
+    try { return new URL(path, location.href).href; } catch (e) {}
+    try { return location.origin + (path.charAt(0) === '/' ? path : '/' + path); } catch (e) {}
+    return path;
+  }
+  function pathOf(url) {
+    try { var u = new URL(url); return u.origin + u.pathname; } catch (e) { return String(url).split('?')[0]; }
+  }
 
   function emitQuota(opts, pct, resetMs, tb, tt, qs, usageLabel, topupLabel, actId, via) {
     state.emits++;
@@ -169,26 +179,56 @@
     qlog('stage=parse via=' + via + ' subscription-unparsed lines=' + lines.length);
     return false;
   }
+  function scanInlineNextF(opts) {
+    // __next_f 数组在 hydration 后可能被消费/清空（真机 chunks=0），但初始
+    // RSC 仍在内联 <script> 的 self.__next_f.push([1,"..."]) 里，DOM 可读。
+    var scripts = [], withNextF = 0, withSub = 0, parsed = 0;
+    try { scripts = document.querySelectorAll('script:not([src])'); } catch (e) {}
+    for (var i = 0; i < scripts.length; i++) {
+      var txt = scripts[i].textContent || '';
+      if (txt.indexOf('__next_f') === -1) continue;
+      withNextF++;
+      if (txt.indexOf('subscription') === -1 && txt.indexOf('usageRowValueLabel') === -1 &&
+          txt.indexOf('topupBalance') === -1) continue;
+      withSub++;
+      var re = /push\(\[(\d+),("(?:[^"\\]|\\.)*")\]\)/g, m;
+      while ((m = re.exec(txt)) !== null) {
+        var s = '';
+        try { s = JSON.parse(m[2]); } catch (e) { continue; }
+        if (typeof s !== 'string' || !s) continue;
+        parsed++;
+        if (parseRscText(opts, s, '', 'next_f-inline')) return true;
+      }
+    }
+    qlog('stage=req via=next_f-inline scripts=' + scripts.length +
+      ' withNextF=' + withNextF + ' withSub=' + withSub + ' parsed=' + parsed);
+    return false;
+  }
   function scanNextF(opts) {
     try {
-      var chunks = null, wrapped = false;
+      var chunks = null, wrapped = false, wrappedErr = '', hasWrappedObj = false;
       try {
-        if (window.wrappedJSObject && window.wrappedJSObject.__next_f) {
+        hasWrappedObj = !!window.wrappedJSObject;
+        if (hasWrappedObj && window.wrappedJSObject.__next_f) {
           chunks = window.wrappedJSObject.__next_f; wrapped = true;
         }
-      } catch (e) {}
+      } catch (e) { wrappedErr = String((e && e.message) || e).slice(0, 60); }
       if (!chunks && Array.isArray(window.__next_f)) chunks = window.__next_f;
-      qlog('stage=req via=next_f wrapped=' + wrapped +
-        ' chunks=' + (chunks && chunks.length ? chunks.length : 0));
-      if (!chunks || typeof chunks.length !== 'number') return false;
-      for (var i = 0; i < chunks.length; i++) {
-        var it = chunks[i];
-        var s = '';
-        try {
-          s = (it && typeof it[1] === 'string') ? it[1] : (typeof it === 'string' ? it : '');
-        } catch (e) {}
-        if (s && parseRscText(opts, s, '', 'next_f')) return true;
+      qlog('stage=req via=next_f wrappedObj=' + hasWrappedObj + ' wrapped=' + wrapped +
+        ' chunks=' + (chunks && chunks.length ? chunks.length : 0) +
+        ' readyState=' + document.readyState +
+        (wrappedErr ? ' wrappedErr=' + wrappedErr : ''));
+      if (chunks && typeof chunks.length === 'number') {
+        for (var i = 0; i < chunks.length; i++) {
+          var it = chunks[i];
+          var s = '';
+          try {
+            s = (it && typeof it[1] === 'string') ? it[1] : (typeof it === 'string' ? it : '');
+          } catch (e) {}
+          if (s && parseRscText(opts, s, '', 'next_f')) return true;
+        }
       }
+      return scanInlineNextF(opts);
     } catch (e) { qlog('stage=parse via=next_f FAILED ' + (e && e.message)); }
     return false;
   }
@@ -242,7 +282,7 @@
     var re3 = /fetchSubscription[^;]{0,180}["']([0-9a-f]{40,64})["']/i;
     for (var k = 0; k < urls.length; k++) {
       try {
-        var r = await fetch(urls[k], { cache: 'force-cache', credentials: 'include' });
+        var r = await fetch(absUrl(urls[k]), { cache: 'force-cache', credentials: 'include' });
         if (!r.ok) continue;
         var t = await r.text();
         if (t.indexOf('fetchSubscription') === -1) continue;
@@ -263,9 +303,10 @@
     if (p !== '/') paths.push('/');
     for (var i = 0; i < paths.length; i++) {
       try {
-        qlog('stage=req POST path=' + paths[i] + ' act=' + actTag(actId) +
+        var url = absUrl(paths[i]);
+        qlog('stage=req POST path=' + pathOf(url) + ' act=' + actTag(actId) +
           ' mode=' + opts.mode + ' hidden=' + document.hidden);
-        var resp = await fetch(paths[i], {
+        var resp = await fetch(url, {
           method: 'POST', credentials: 'include',
           headers: {
             'Accept': 'text/x-component',
@@ -275,12 +316,12 @@
           body: '[{"includeAgreement":false}]'
         });
         var txt = resp ? await resp.text() : '';
-        qlog('stage=resp path=' + paths[i] + ' status=' + (resp ? resp.status : 0) +
+        qlog('stage=resp path=' + pathOf(url) + ' status=' + (resp ? resp.status : 0) +
           ' len=' + (txt ? txt.length : 0) +
           ' ct=' + ((resp && resp.headers && resp.headers.get('content-type')) || '-'));
         if (resp && resp.ok && parseRscText(opts, txt, actId, 'post')) return true;
       } catch (e) {
-        qlog('stage=resp path=' + paths[i] + ' FAILED ' + (e && e.message));
+        qlog('stage=resp path=' + pathOf(url) + ' FAILED ' + (e && e.message));
       }
     }
     return false;
