@@ -1665,6 +1665,16 @@ public class MainActivity extends AppCompatActivity {
             ids.add(activeFuelAccountId);
         }
         ids.addAll(textChannelRouter.getProtectedAccountIds());
+        if (hasSystemNotificationsKeepAlive() && store != null) {
+            for (Account a : store.all()) {
+                if (!a.hibernated) ids.add(a.id);
+            }
+        }
+        if (taskBoardEnabled && store != null) {
+            for (Account a : store.all()) {
+                if (taskBoard.hasRunningTask(a.id)) ids.add(a.id);
+            }
+        }
         return ids;
     }
 
@@ -2393,10 +2403,16 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- 全屏模式 ----------
 
+    private boolean pageFullscreen;
+
     private void enterFullscreen() {
+        enterFullscreen(true);
+    }
+
+    private void enterFullscreen(boolean persist) {
         if (fullscreen) return;
         fullscreen = true;
-        store.setFullscreen(true);
+        if (persist) store.setFullscreen(true);
         rail.setVisibility(View.GONE);
         edgeSwipe.setVisibility(View.VISIBLE);
         // 锁定抽屉，避免左缘手势先被抽屉拦截
@@ -2405,9 +2421,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void exitFullscreen() {
+        exitFullscreen(true);
+    }
+
+    private void exitFullscreen(boolean persist) {
         if (!fullscreen) return;
         fullscreen = false;
-        store.setFullscreen(false);
+        if (persist) store.setFullscreen(false);
         rail.setVisibility(View.VISIBLE);
         edgeSwipe.setVisibility(View.GONE);
         drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED);
@@ -2533,7 +2553,16 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onGeckoTitle(long accountId, String title) {
-                // 标题暂无 UI 消费（通知探针在页面内），保留日志面
+                // 标题未读数兜底（与 WebView onReceivedTitle 一致），
+                // 探针注入失败时仍能提醒。
+                int curUnread = NotificationProbeHelper.parseTitleUnreadCount(title);
+                Integer prev = lastTitleUnreadByAccount.put(accountId, curUnread);
+                if (prev != null && curUnread > prev) {
+                    DiagLog.log("[notify-probe]", "acct=" + accountId
+                            + " titleUnread=" + prev + "->" + curUnread);
+                    maybeNotifyUnreadFromTitle(accountId, curUnread,
+                            geckoEngine != null ? geckoEngine.urlFor(accountId) : "");
+                }
             }
 
             @Override
@@ -2544,8 +2573,11 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onGeckoFullScreen(boolean fullScreen) {
-                if (fullScreen) enterFullscreen();
-                else exitFullscreen();
+                // 页面全屏不落盘，不覆盖用户手动全屏偏好
+                pageFullscreen = fullScreen;
+                DiagLog.log("[gecko]", "page-fullscreen=" + fullScreen);
+                if (fullScreen) enterFullscreen(false);
+                else exitFullscreen(false);
             }
 
             @Override
@@ -2589,6 +2621,12 @@ public class MainActivity extends AppCompatActivity {
 
     private WebView getOrCreateGeckoHandle(final Account a, final String initialUrl,
                                            final boolean forceProxyReset) {
+        return getOrCreateGeckoHandle(a, initialUrl, forceProxyReset,
+                store != null && a.id == store.getCurrentId());
+    }
+
+    private WebView getOrCreateGeckoHandle(final Account a, final String initialUrl,
+                                           final boolean forceProxyReset, final boolean show) {
         if (geckoEngine == null) initGeckoEngine();
         GeckoHandleWebView handle = new GeckoHandleWebView(a.id);
         handle.setLayoutParams(new FrameLayout.LayoutParams(
@@ -2601,11 +2639,11 @@ public class MainActivity extends AppCompatActivity {
                 ? initialUrl.trim() : START_URL;
         loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
         boolean created = geckoEngine.activateAccount(a.id, targetUrl,
-                collectProtectedWebViewAccountIds());
+                collectProtectedWebViewAccountIds(), show);
         if (!created && forceProxyReset) {
             geckoEngine.loadUri(a.id, targetUrl);
         }
-        geckoEngine.view().bringToFront();
+        if (show) geckoEngine.view().bringToFront();
         return handle;
     }
 
@@ -2721,6 +2759,7 @@ public class MainActivity extends AppCompatActivity {
                             bridge.onFetchFailed(args.optString(0), args.optString(1));
                             break;
                         default:
+                            DiagLog.log("[bridge]", "unknown method " + name + "." + method);
                             break;
                     }
                     break;
@@ -2754,6 +2793,7 @@ public class MainActivity extends AppCompatActivity {
                             bridge.onStandaloneQuota(args.optString(0));
                             break;
                         default:
+                            DiagLog.log("[bridge]", "unknown method " + name + "." + method);
                             break;
                     }
                     break;
@@ -2773,17 +2813,23 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private WebView getOrCreateWebView(final Account a, final String initialUrl, final boolean forceProxyReset) {
+        return getOrCreateWebView(a, initialUrl, forceProxyReset,
+                store != null && a.id == store.getCurrentId());
+    }
+
+    private WebView getOrCreateWebView(final Account a, final String initialUrl,
+                                       final boolean forceProxyReset, final boolean show) {
         WebView wv = webViews.get(a.id);
         if (wv != null) {
             if (USE_GECKO && geckoEngine != null) {
                 geckoEngine.applyProxy(a.id, a.proxy, forceProxyReset);
                 geckoEngine.activateAccount(a.id, START_URL,
-                        collectProtectedWebViewAccountIds());
-                geckoEngine.view().bringToFront();
+                        collectProtectedWebViewAccountIds(), show);
+                if (show) geckoEngine.view().bringToFront();
             }
             return wv;
         }
-        if (USE_GECKO) return getOrCreateGeckoHandle(a, initialUrl, forceProxyReset);
+        if (USE_GECKO) return getOrCreateGeckoHandle(a, initialUrl, forceProxyReset, show);
 
         wv = new WebView(this);
         wv.setLayoutParams(new FrameLayout.LayoutParams(
@@ -4460,6 +4506,7 @@ public class MainActivity extends AppCompatActivity {
         final String proxy;
         final String customTreeUri;
         volatile String displayName;
+        volatile String geckoCookieHeader;
         volatile boolean cancelled;
         volatile long downloadedBytes;
         volatile long totalBytes;
@@ -4543,6 +4590,11 @@ public class MainActivity extends AppCompatActivity {
                 token, accountId, url, userAgent, referer, contentDisposition, mimeType,
                 accountCookies, accountProxy, customTreeUri, preview.fileName);
         activeWebDownloads.put(token, session);
+        if (USE_GECKO && geckoEngine != null) {
+            // 预取该账号 Gecko cookie，供原生/DM 回退（WebView CookieManager 为空）
+            geckoEngine.cookiesHeader(accountId, url,
+                    header -> session.geckoCookieHeader = header);
+        }
         showDownloadProgressBanner(token, preview.fileName, 0L, 0L);
         if (view != null) {
             view.evaluateJavascript(MediaDownloadHelper.buildWebFetchDownloadScript(token, url), null);
@@ -4612,6 +4664,8 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void onTaskEvent(String json) {
+            DiagLog.log("[briefing]", "acct=" + accountId + " event enabled=" + taskBoardEnabled
+                    + " len=" + (json != null ? json.length() : -1));
             if (!taskBoardEnabled || json == null || json.length() > 16_384) return;
             TaskBoardStore.ParsedTaskEvent ev = TaskBoardStore.parseEventJson(json);
             if (ev == null) return;
@@ -4624,6 +4678,8 @@ public class MainActivity extends AppCompatActivity {
                 if (currentUrl != null && !currentUrl.isEmpty() && !MuseUrlHelper.isMusePage(currentUrl)) {
                     return;
                 }
+                DiagLog.log("[briefing]", "acct=" + accountId + " probe type=" + ev.type
+                        + " title=" + DiagLog.sanitize(ev.title));
                 boolean changed = taskBoard.reportEvent(
                         accountId,
                         ev.type,
@@ -4631,6 +4687,9 @@ public class MainActivity extends AppCompatActivity {
                         ev.title,
                         ev.summary,
                         System.currentTimeMillis());
+                TaskBoardStore.Snapshot snap = taskBoard.snapshot();
+                DiagLog.log("[briefing]", "acct=" + accountId + " summary changed=" + changed
+                        + " total=" + snap.totalCount() + " running=" + snap.runningCount);
                 if (!changed) return;
                 if ("completed".equals(ev.type) || "review".equals(ev.type)) {
                     maybeNotifyTaskEvent(accountId, ev);
@@ -4845,7 +4904,11 @@ public class MainActivity extends AppCompatActivity {
                             public boolean isCancelled() {
                                 return session.cancelled;
                             }
-                        });
+                        },
+                        session.geckoCookieHeader);
+                DiagLog.log("[download-gecko]", "native fallback acct=" + session.accountId
+                        + " cookieSrc=" + (session.geckoCookieHeader != null
+                        && !session.geckoCookieHeader.isEmpty() ? "gecko" : "webview-empty"));
                 activeWebDownloads.remove(session.token);
                 runOnUiThread(() -> showDownloadSavedBanner(saved));
                 return;
@@ -4887,11 +4950,12 @@ public class MainActivity extends AppCompatActivity {
             if (session.referer != null && !session.referer.isEmpty()) {
                 req.addRequestHeader("Referer", session.referer);
             }
-            if (cm != null) {
-                String cookies = cm.getCookie(session.url);
-                if (cookies != null && !cookies.isEmpty()) {
-                    req.addRequestHeader("Cookie", cookies);
-                }
+            String cookies = session.geckoCookieHeader;
+            if ((cookies == null || cookies.isEmpty()) && cm != null) {
+                cookies = cm.getCookie(session.url);
+            }
+            if (cookies != null && !cookies.isEmpty()) {
+                req.addRequestHeader("Cookie", cookies);
             }
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
             long dmId = dm.enqueue(req);
@@ -5768,7 +5832,7 @@ public class MainActivity extends AppCompatActivity {
         hideErrorOverlay();
         if (standbyState != null) standbyState.setVisibility(View.GONE);
 
-        WebView rebuilt = getOrCreateWebView(a, targetUrl, true);
+        WebView rebuilt = getOrCreateWebView(a, targetUrl, true, true);
         if (rebuilt == null) {
             updateStandbyVisibility();
             return;
@@ -5905,7 +5969,7 @@ public class MainActivity extends AppCompatActivity {
         if (existedBefore) {
             ProxyHelper.applyForAccount(a.id, a.proxy);
         }
-        WebView target = getOrCreateWebView(a);
+        WebView target = getOrCreateWebView(a, START_URL, false, true);
         if (target == null) {
             if (previous != null) ProxyHelper.applyForAccount(previous.id, previous.proxy);
             else ProxyHelper.apply("");
@@ -5937,6 +6001,8 @@ public class MainActivity extends AppCompatActivity {
         syncWebViewPoolBridge(target, a.id);
         target.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
         if (existedBefore) {
+            target.evaluateJavascript(ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
+            DiagLog.log("[theme-gecko]", "acct=" + a.id + " dark=" + darkTheme + " phase=switch");
             dispatchOnlineRecovery(target);
             if (mergedPools != null && mergedPools.findPoolForAccount(a.id) != null) {
                 target.evaluateJavascript(MergedPoolBridgeHelper.buildProbeQuotaScript(true), null);
@@ -6077,12 +6143,12 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             lastLoggedProbeAt = nowMs;
-            // cookie storeId 与 contextId 映射未真机验证：当前账号探测准确，
-            // 后台账号可能取到默认 store 结果（降级标注，见 GeckoEngine.cookiesHeader）
+            // 逐账号按 contextId 对应 store 探测（旧版不带 storeId 查默认
+            // store 且所有账号共用同一结果，全显示未登录）。
             for (Account a : store.all()) {
                 if (a.hibernated) continue;
                 final Account acct = a;
-                geckoEngine.cookiesHeader(START_URL, header -> {
+                geckoEngine.cookiesHeader(acct.id, START_URL, header -> {
                     boolean logged = header != null && header.contains(AUTH_COOKIE_MARKER);
                     if (logged != acct.logged) {
                         acct.logged = logged;
