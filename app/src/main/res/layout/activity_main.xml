@@ -28,10 +28,16 @@
                 android:paddingTop="8dp"
                 android:paddingBottom="8dp">
 
+                <!-- 左上图标横排：展开/任务/共享 -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="48dp"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
                 <FrameLayout
                     android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:layout_gravity="center_horizontal">
+                    android:layout_height="48dp">
 
                     <ImageButton
                         android:id="@+id/btnRailExpand"
@@ -48,9 +54,6 @@
                     android:id="@+id/railTaskWrap"
                     android:layout_width="48dp"
                     android:layout_height="48dp"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="2dp"
-                    android:layout_marginBottom="4dp"
                     android:visibility="gone">
 
                     <ImageButton
@@ -84,9 +87,6 @@
                     android:id="@+id/railSharedWrap"
                     android:layout_width="48dp"
                     android:layout_height="48dp"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="2dp"
-                    android:layout_marginBottom="4dp"
                     android:visibility="gone">
 
                     <ImageButton
@@ -116,6 +116,8 @@
                         android:visibility="gone" />
                 </FrameLayout>
 
+                </LinearLayout>
+
                 <ScrollView
                     android:layout_width="match_parent"
                     android:layout_height="0dp"
@@ -134,11 +136,16 @@
                         android:paddingBottom="2dp" />
                 </ScrollView>
 
-                <!-- 日夜模式切换 -->
+                <!-- 左下图标横排：日夜/全屏/添加 -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="48dp"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
                 <FrameLayout
                     android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:layout_gravity="center_horizontal">
+                    android:layout_height="48dp">
 
                     <ImageButton
                         android:id="@+id/btnThemeToggle"
@@ -153,8 +160,7 @@
 
                 <FrameLayout
                     android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:layout_gravity="center_horizontal">
+                    android:layout_height="48dp">
 
                     <ImageButton
                         android:id="@+id/btnFullscreen"
@@ -169,8 +175,7 @@
 
                 <FrameLayout
                     android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:layout_gravity="center_horizontal">
+                    android:layout_height="48dp">
 
                     <ImageButton
                         android:id="@+id/btnRailAdd"
@@ -182,6 +187,8 @@
                         android:src="@drawable/ic_plus"
                         app:tint="@color/blue" />
                 </FrameLayout>
+
+                </LinearLayout>
             </LinearLayout>
 
             <!-- 主区：合并虚拟账号超薄调度条 + 限额浮条 + Muse 原生网页 -->
