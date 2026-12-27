@@ -14,6 +14,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.webkit.CookieManager;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -28,9 +29,12 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -78,13 +82,26 @@ public final class MediaDownloadHelper {
         public final Destination destination;
         public final boolean usedCustomDir;
         public final boolean customDirFallback;
+        /** 产物检测结果：实际字节数、魔数识别类型、校验说明（ok/renamed/...）。 */
+        public final long verifiedBytes;
+        public final String detectedType;
+        public final String verifyNote;
 
         public SavedMedia(Uri uri, Destination destination,
                           boolean usedCustomDir, boolean customDirFallback) {
+            this(uri, destination, usedCustomDir, customDirFallback, -1L, null, null);
+        }
+
+        public SavedMedia(Uri uri, Destination destination,
+                          boolean usedCustomDir, boolean customDirFallback,
+                          long verifiedBytes, String detectedType, String verifyNote) {
             this.uri = uri;
             this.destination = destination;
             this.usedCustomDir = usedCustomDir;
             this.customDirFallback = customDirFallback;
+            this.verifiedBytes = verifiedBytes;
+            this.detectedType = detectedType;
+            this.verifyNote = verifyNote;
         }
     }
 
@@ -98,6 +115,11 @@ public final class MediaDownloadHelper {
         private final boolean customDirFallback;
         private final String scanFilePath;
         private boolean finished;
+        private long bytesWritten;
+        private long expectedBytes = -1L;
+        private final byte[] head = new byte[32];
+        private int headLen;
+        private String sourceUrl;
 
         PendingMedia(Context appContext, ContentResolver resolver, Uri uri, OutputStream out,
                      Destination destination, boolean isSaf, boolean customDirFallback,
@@ -112,6 +134,38 @@ public final class MediaDownloadHelper {
             this.scanFilePath = scanFilePath;
         }
 
+        /** 记录来源 URL（仅用于 [download] 日志，输出时去 query）。 */
+        public void setSourceUrl(String url) {
+            this.sourceUrl = url;
+        }
+
+        /** 已知确切总长时设置（原生 HTTP 无内容编码时），commit 校验截断。 */
+        public void setExpectedBytes(long expected) {
+            this.expectedBytes = expected;
+        }
+
+        public long bytesWritten() {
+            return bytesWritten;
+        }
+
+        public void write(byte[] buf) throws IOException {
+            write(buf, 0, buf.length);
+        }
+
+        public void write(byte[] buf, int off, int len) throws IOException {
+            out.write(buf, off, len);
+            if (headLen < head.length) {
+                int n = Math.min(len, head.length - headLen);
+                System.arraycopy(buf, off, head, headLen, n);
+                headLen += n;
+            }
+            bytesWritten += len;
+        }
+
+        /**
+         * 产物检测后发布：大小>0、已知总长不截断、魔数与后缀一致；
+         * 后缀与魔数不一致自动重命名修正，HTML/JSON 错误页冒充二进制文件则报错删除。
+         */
         public SavedMedia commit() throws IOException {
             if (finished) return new SavedMedia(uri, destination, isSaf, customDirFallback);
             finished = true;
@@ -123,19 +177,96 @@ public final class MediaDownloadHelper {
                 } catch (IOException ignored) {
                 }
             }
+            String detected = detectMagicType(head, headLen);
+            String note = "ok";
+            Destination effective = destination;
+            Uri effectiveUri = uri;
+            try {
+                if (bytesWritten <= 0) {
+                    throw new IOException("Empty download (0 bytes)");
+                }
+                if (expectedBytes > 0 && bytesWritten != expectedBytes) {
+                    throw new IOException("Truncated download: " + bytesWritten
+                            + "/" + expectedBytes + " bytes");
+                }
+                String curExt = extensionOf(destination.fileName);
+                if (detected != null && isErrorPageType(detected)
+                        && curExt != null && BINARY_EXTS.contains(curExt)) {
+                    throw new IOException("Download is an error page (" + detected
+                            + "), not ." + curExt);
+                }
+                String corrected = correctedFileName(destination.fileName, detected);
+                if (corrected != null && !corrected.equals(destination.fileName)) {
+                    String newMime = EXT_TO_MIME.get(extensionOf(corrected));
+                    if (newMime == null) newMime = destination.mimeType;
+                    Uri renamed = renamePending(corrected, newMime);
+                    if (renamed != null) {
+                        effectiveUri = renamed;
+                        effective = new Destination(destination.category,
+                                destination.relativePath, newMime, corrected);
+                        note = "renamed:" + destination.fileName + "->" + corrected;
+                    } else {
+                        note = "ext-mismatch-rename-failed:detected=" + detected;
+                    }
+                } else if (detected == null && curExt != null
+                        && MAGIC_EXTS.contains(curExt)) {
+                    note = "magic-unknown:ext=" + curExt;
+                }
+            } catch (IOException e) {
+                deletePending();
+                DiagLog.log("download", "[download] verify-fail url=" + DiagLog.safeUrl(sourceUrl)
+                        + " file=" + destination.fileName + " ext=" + extensionOf(destination.fileName)
+                        + " mime=" + destination.mimeType + " bytes=" + bytesWritten
+                        + " detected=" + detected + " error=" + e.getMessage());
+                throw e;
+            }
             if (!isSaf) {
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                resolver.update(uri, done, null, null);
+                resolver.update(effectiveUri, done, null, null);
             } else if (scanFilePath != null && !scanFilePath.isEmpty()) {
                 try {
                     MediaScannerConnection.scanFile(
                             appContext, new String[]{scanFilePath},
-                            new String[]{destination.mimeType}, null);
+                            new String[]{effective.mimeType}, null);
                 } catch (Exception ignored) {
                 }
             }
-            return new SavedMedia(uri, destination, isSaf, customDirFallback);
+            DiagLog.log("download", "[download] saved url=" + DiagLog.safeUrl(sourceUrl)
+                    + " file=" + effective.fileName + " ext=" + extensionOf(effective.fileName)
+                    + " mime=" + effective.mimeType + " bytes=" + bytesWritten
+                    + " detected=" + detected + " verify=" + note
+                    + " saf=" + isSaf + " fallback=" + customDirFallback);
+            return new SavedMedia(effectiveUri, effective, isSaf, customDirFallback,
+                    bytesWritten, detected, note);
+        }
+
+        private Uri renamePending(String newName, String newMime) {
+            try {
+                if (isSaf) {
+                    Uri renamed = DocumentsContract.renameDocument(resolver, uri, newName);
+                    return renamed != null ? renamed : uri;
+                }
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, newName);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, newMime);
+                int rows = resolver.update(uri, values, null, null);
+                return rows > 0 ? uri : null;
+            } catch (Exception e) {
+                Log.w("MuseDownload", "rename after verify failed: " + e.getMessage());
+                return null;
+            }
+        }
+
+        private void deletePending() {
+            try {
+                if (isSaf) {
+                    DocumentsContract.deleteDocument(resolver, uri);
+                } else {
+                    resolver.delete(uri, null, null);
+                }
+            } catch (Exception ignored) {
+            }
         }
 
         public void abort() {
@@ -145,14 +276,7 @@ public final class MediaDownloadHelper {
                 out.close();
             } catch (IOException ignored) {
             }
-            try {
-                if (isSaf) {
-                    DocumentsContract.deleteDocument(resolver, uri);
-                } else {
-                    resolver.delete(uri, null, null);
-                }
-            } catch (Exception ignored) {
-            }
+            deletePending();
         }
     }
 
@@ -173,9 +297,9 @@ public final class MediaDownloadHelper {
     }
 
     private static final Pattern CD_FILENAME_STAR = Pattern.compile(
-            "filename\\*\\s*=\\s*(?:UTF-8|utf-8)?''([^;\\r\\n]+)", Pattern.CASE_INSENSITIVE);
+            "filename\\*\\s*=\\s*([^'\\s;]*)'[^']*'([^;\\r\\n]+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern CD_FILENAME_QUOTED = Pattern.compile(
-            "filename\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+            "filename\\s*=\\s*\"((?:\\\\.|[^\"\\\\])*)\"", Pattern.CASE_INSENSITIVE);
     private static final Pattern CD_FILENAME_PLAIN = Pattern.compile(
             "filename\\s*=\\s*([^;\\s\\r\\n]+)", Pattern.CASE_INSENSITIVE);
 
@@ -218,6 +342,37 @@ public final class MediaDownloadHelper {
         registerMime("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
         registerMime("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
         registerMime("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
+
+        registerMime("apk", "application/vnd.android.package-archive");
+        EXT_TO_MIME.put("aab", "application/octet-stream");
+        registerMime("gz", "application/gzip");
+        registerMime("tgz", "application/gzip");
+        registerMime("tar", "application/x-tar");
+        registerMime("7z", "application/x-7z-compressed");
+        registerMime("rar", "application/vnd.rar");
+        registerMime("bz2", "application/x-bzip2");
+        registerMime("xz", "application/x-xz");
+        registerMime("jar", "application/java-archive");
+        registerMime("epub", "application/epub+zip");
+        registerMime("doc", "application/msword");
+        registerMime("xls", "application/vnd.ms-excel");
+        registerMime("ppt", "application/vnd.ms-powerpoint");
+        registerMime("odt", "application/vnd.oasis.opendocument.text");
+        registerMime("ods", "application/vnd.oasis.opendocument.spreadsheet");
+        registerMime("odp", "application/vnd.oasis.opendocument.presentation");
+        registerMime("rtf", "application/rtf");
+        registerMime("iso", "application/x-iso9660-image");
+        registerMime("dmg", "application/x-apple-diskimage");
+        registerMime("exe", "application/x-msdownload");
+        registerMime("msi", "application/x-msi");
+        registerMime("deb", "application/vnd.debian.binary-package");
+        registerMime("opus", "audio/opus");
+        registerMime("aac", "audio/aac");
+        registerMime("avi", "video/x-msvideo");
+        registerMime("wmv", "video/x-ms-wmv");
+        registerMime("flv", "video/x-flv");
+        registerMime("wasm", "application/wasm");
+        registerMime("xml", "application/xml");
 
         // 优先后缀（覆盖上面可能后注册的别名）
         MIME_TO_EXT.put("image/jpeg", "jpg");
@@ -298,21 +453,71 @@ public final class MediaDownloadHelper {
         if (contentDisposition != null && !contentDisposition.isEmpty()) {
             Matcher mStar = CD_FILENAME_STAR.matcher(contentDisposition);
             if (mStar.find()) {
-                String decoded = urlDecodeSafe(mStar.group(1).trim());
+                String decoded = decodeRfc5987(mStar.group(1), mStar.group(2).trim());
                 if (!decoded.isEmpty()) return decoded;
             }
             Matcher mQuoted = CD_FILENAME_QUOTED.matcher(contentDisposition);
             if (mQuoted.find()) {
-                String val = urlDecodeSafe(mQuoted.group(1).trim());
+                String val = percentDecodeUtf8(unescapeQuoted(mQuoted.group(1)).trim());
                 if (!val.isEmpty()) return val;
             }
             Matcher mPlain = CD_FILENAME_PLAIN.matcher(contentDisposition);
             if (mPlain.find()) {
-                String val = urlDecodeSafe(mPlain.group(1).trim());
+                String val = percentDecodeUtf8(stripQuotes(mPlain.group(1).trim()));
                 if (!val.isEmpty()) return val;
             }
         }
         return extractUrlPathName(url);
+    }
+
+    private static String unescapeQuoted(String s) {
+        return s.replace("\\\"", "\"").replace("\\\\", "\\");
+    }
+
+    private static String stripQuotes(String s) {
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            return s.substring(1, s.length() - 1);
+        }
+        return s;
+    }
+
+    /** RFC 5987 filename*=charset'lang'percent-encoded，按声明字符集解码。 */
+    static String decodeRfc5987(String charset, String value) {
+        String cs = (charset == null || charset.isEmpty()) ? "UTF-8" : charset;
+        try {
+            return new String(percentDecodeBytes(value), cs);
+        } catch (Exception e) {
+            return percentDecodeUtf8(value);
+        }
+    }
+
+    /** 百分号解码（UTF-8），保留 '+' 字面量（文件名里不是空格）。 */
+    static String percentDecodeUtf8(String s) {
+        if (s == null) return "";
+        try {
+            return new String(percentDecodeBytes(s), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return s;
+        }
+    }
+
+    private static byte[] percentDecodeBytes(String s) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%' && i + 2 < s.length()) {
+                int hi = Character.digit(s.charAt(i + 1), 16);
+                int lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi << 4) + lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            byte[] b = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+            out.write(b, 0, b.length);
+        }
+        return out.toByteArray();
     }
 
     private static String extractUrlPathName(String url) {
@@ -327,7 +532,7 @@ public final class MediaDownloadHelper {
             if (path == null || path.isEmpty() || "/".equals(path)) return null;
             int slash = path.lastIndexOf('/');
             String seg = slash >= 0 ? path.substring(slash + 1) : path;
-            seg = urlDecodeSafe(seg.trim());
+            seg = percentDecodeUtf8(seg.trim());
             if (seg.isEmpty() || !seg.contains(".")) return null;
             return seg;
         } catch (Exception e) {
@@ -358,15 +563,126 @@ public final class MediaDownloadHelper {
     }
 
     static String ensureExtension(String fileName, String mimeType) {
-        String desiredExt = MIME_TO_EXT.get(cleanMime(mimeType));
+        String mime = cleanMime(mimeType);
+        String desiredExt = MIME_TO_EXT.get(mime);
         String currentExt = extensionOf(fileName);
         if (desiredExt == null) return fileName;
         if (currentExt == null) return fileName + "." + desiredExt;
-        if ("bin".equals(currentExt) || "tmp".equals(currentExt)) {
+        if ("bin".equals(currentExt) || "tmp".equals(currentExt)
+                || "crdownload".equals(currentExt) || "download".equals(currentExt)) {
+            int dot = fileName.lastIndexOf('.');
+            return fileName.substring(0, dot + 1) + desiredExt;
+        }
+        // 后缀与 MIME 明确不一致时以 MIME 为准修正，避免 MediaStore/SAF 改名或双后缀；
+        // zip 家族（docx/apk/epub 等）服务端常报 application/zip，保留原后缀。
+        String extMime = EXT_TO_MIME.get(currentExt);
+        if (extMime != null && !extMime.equals(mime)
+                && !("application/zip".equals(mime) && ZIP_FAMILY_EXTS.contains(currentExt))
+                && !("application/octet-stream".equals(mime))) {
             int dot = fileName.lastIndexOf('.');
             return fileName.substring(0, dot + 1) + desiredExt;
         }
         return fileName;
+    }
+
+    private static final Set<String> ZIP_FAMILY_EXTS = new HashSet<>(Arrays.asList(
+            "zip", "apk", "aab", "jar", "war", "docx", "xlsx", "pptx", "epub",
+            "odt", "ods", "odp"));
+    private static final Set<String> BINARY_EXTS = new HashSet<>(Arrays.asList(
+            "zip", "apk", "aab", "jar", "docx", "xlsx", "pptx", "epub", "pdf",
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif",
+            "mp4", "m4v", "mov", "mkv", "webm", "mp3", "wav", "flac", "gz",
+            "7z", "rar", "tar", "iso", "dmg", "exe", "msi", "deb"));
+    private static final Set<String> MAGIC_EXTS = new HashSet<>(Arrays.asList(
+            "zip", "apk", "jar", "docx", "xlsx", "pptx", "epub", "pdf", "png",
+            "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "m4v", "mov", "m4a",
+            "mp3", "wav", "flac", "ogg", "gz", "7z", "rar", "bz2", "xz",
+            "mkv", "webm", "wasm"));
+
+    static boolean isErrorPageType(String detected) {
+        return "html".equals(detected) || "json".equals(detected);
+    }
+
+    /**
+     * 按文件头魔数识别真实类型，返回建议后缀；无法识别返回 null。
+     * zip 家族内部（apk/docx/epub）魔数相同，统一返回 "zip"，由 correctedFileName 保留原后缀。
+     */
+    static String detectMagicType(byte[] h, int len) {
+        if (h == null || len <= 0) return null;
+        if (startsWith(h, len, 0x50, 0x4B, 0x03, 0x04)
+                || startsWith(h, len, 0x50, 0x4B, 0x05, 0x06)
+                || startsWith(h, len, 0x50, 0x4B, 0x07, 0x08)) return "zip";
+        if (startsWith(h, len, 0x89, 0x50, 0x4E, 0x47)) return "png";
+        if (startsWith(h, len, 0xFF, 0xD8, 0xFF)) return "jpg";
+        if (asciiAt(h, len, 0, "GIF8")) return "gif";
+        if (asciiAt(h, len, 0, "RIFF") && asciiAt(h, len, 8, "WEBP")) return "webp";
+        if (asciiAt(h, len, 0, "RIFF") && asciiAt(h, len, 8, "WAVE")) return "wav";
+        if (asciiAt(h, len, 0, "%PDF")) return "pdf";
+        if (asciiAt(h, len, 4, "ftyp")) {
+            String brand = asciiSlice(h, len, 8, 4);
+            if (brand.startsWith("M4A") || brand.startsWith("M4B")) return "m4a";
+            if (brand.startsWith("heic") || brand.startsWith("heix")
+                    || brand.startsWith("mif1") || brand.startsWith("msf1")) return "heic";
+            if (brand.startsWith("avif")) return "avif";
+            if (brand.startsWith("qt")) return "mov";
+            return "mp4";
+        }
+        if (asciiAt(h, len, 0, "ID3") || startsWith(h, len, 0xFF, 0xFB)
+                || startsWith(h, len, 0xFF, 0xF3) || startsWith(h, len, 0xFF, 0xF2)) return "mp3";
+        if (asciiAt(h, len, 0, "OggS")) return "ogg";
+        if (asciiAt(h, len, 0, "fLaC")) return "flac";
+        if (startsWith(h, len, 0x1F, 0x8B)) return "gz";
+        if (startsWith(h, len, 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C)) return "7z";
+        if (asciiAt(h, len, 0, "Rar!")) return "rar";
+        if (asciiAt(h, len, 0, "BZh")) return "bz2";
+        if (startsWith(h, len, 0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00)) return "xz";
+        if (startsWith(h, len, 0x1A, 0x45, 0xDF, 0xA3)) return "mkv";
+        if (startsWith(h, len, 0x00, 0x61, 0x73, 0x6D)) return "wasm";
+        if (asciiAt(h, len, 0, "BM")) return "bmp";
+        String text = new String(h, 0, Math.min(len, 32), StandardCharsets.UTF_8)
+                .trim().toLowerCase(Locale.ROOT);
+        if (text.startsWith("<!doctype html") || text.startsWith("<html")) return "html";
+        if (text.startsWith("{\"") || text.startsWith("[{")) return "json";
+        if (text.startsWith("<?xml") || text.startsWith("<svg")) return "xml";
+        return null;
+    }
+
+    private static boolean startsWith(byte[] h, int len, int... magic) {
+        if (len < magic.length) return false;
+        for (int i = 0; i < magic.length; i++) {
+            if ((h[i] & 0xFF) != magic[i]) return false;
+        }
+        return true;
+    }
+
+    private static boolean asciiAt(byte[] h, int len, int off, String s) {
+        if (len < off + s.length()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            if (h[off + i] != (byte) s.charAt(i)) return false;
+        }
+        return true;
+    }
+
+    private static String asciiSlice(byte[] h, int len, int off, int n) {
+        if (len <= off) return "";
+        return new String(h, off, Math.min(n, len - off), StandardCharsets.US_ASCII);
+    }
+
+    /** 魔数与后缀不一致时给出修正文件名；一致或 zip 家族保留时返回原名；无魔数返回 null。 */
+    static String correctedFileName(String fileName, String detected) {
+        if (fileName == null || detected == null) return null;
+        String curExt = extensionOf(fileName);
+        if ("zip".equals(detected) && curExt != null && ZIP_FAMILY_EXTS.contains(curExt)) {
+            return fileName;
+        }
+        if (detected.equals(curExt)) return fileName;
+        if ("jpg".equals(detected) && "jpeg".equals(curExt)) return fileName;
+        if ("mkv".equals(detected) && "webm".equals(curExt)) return fileName;
+        if ("xml".equals(detected) && "svg".equals(curExt)) return fileName;
+        int dot = fileName.lastIndexOf('.');
+        String stem = (dot > 0) ? fileName.substring(0, dot) : fileName;
+        // 去掉 MediaStore 重名后缀 " (1)" 后的修正仍保留该标记
+        return stem + "." + detected;
     }
 
     static String extensionOf(String name) {
@@ -419,7 +735,7 @@ public final class MediaDownloadHelper {
         try {
             byte[] bytes = isBase64
                     ? java.util.Base64.getMimeDecoder().decode(body)
-                    : urlDecodeSafe(body).getBytes(StandardCharsets.UTF_8);
+                    : percentDecodeUtf8(body).getBytes(StandardCharsets.UTF_8);
             return new DataUrlPayload(mime, bytes);
         } catch (Exception e) {
             return null;
@@ -754,8 +1070,11 @@ public final class MediaDownloadHelper {
             }
             throw new IOException("MediaStore openOutputStream returned null");
         }
+        String actualName = queryDisplayName(resolver, itemUri, dest.fileName);
+        Destination effective = actualName.equals(dest.fileName) ? dest
+                : new Destination(dest.category, relPath, dest.mimeType, actualName);
         return new PendingMedia(ctx.getApplicationContext(), resolver, itemUri, out,
-                dest, false, customDirFallback, null);
+                effective, false, customDirFallback, null);
     }
 
     /**
@@ -903,11 +1222,21 @@ public final class MediaDownloadHelper {
             String mergedCd = (respCd != null && !respCd.isEmpty()) ? respCd : contentDisposition;
             String mergedMime = (respCt != null && !isGenericMime(cleanMime(respCt))) ? respCt : mimeType;
             Destination dest = resolveDestination(currentUrl, mergedCd, mergedMime, null);
+            DiagLog.log("download", "[download] native-start url=" + DiagLog.safeUrl(currentUrl)
+                    + " file=" + dest.fileName + " ext=" + extensionOf(dest.fileName)
+                    + " mime=" + dest.mimeType + " respMime=" + cleanMime(respCt)
+                    + " cd=" + (mergedCd != null && !mergedCd.isEmpty()));
             pending = openPendingDownload(ctx, dest, customTreeUri);
+            pending.setSourceUrl(currentUrl);
 
             byte[] buf = new byte[65536];
             long total = 0;
             long expectedTotal = conn.getContentLengthLong();
+            String encoding = conn.getContentEncoding();
+            if (expectedTotal > 0 && (encoding == null || encoding.isEmpty()
+                    || "identity".equalsIgnoreCase(encoding))) {
+                pending.setExpectedBytes(expectedTotal);
+            }
             if (listener != null) {
                 listener.onProgress(0L, expectedTotal);
             }
@@ -917,7 +1246,7 @@ public final class MediaDownloadHelper {
                     if (listener != null && listener.isCancelled()) {
                         throw new DownloadCancelledException();
                     }
-                    pending.out.write(buf, 0, n);
+                    pending.write(buf, 0, n);
                     total += n;
                     if (listener != null) {
                         listener.onProgress(total, expectedTotal);
