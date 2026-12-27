@@ -9,7 +9,7 @@ package com.seekstars.muselauncher;
  */
 public final class AutoApproveHelper {
 
-    public static final String SCRIPT_VERSION = "2.7-launcher";
+    public static final String SCRIPT_VERSION = "2.8-launcher";
 
     public static final int LEVEL_OFF = 0;
     public static final int LEVEL_FOREGROUND = 1;
@@ -57,7 +57,7 @@ public final class AutoApproveHelper {
         sb.append("(function () {\n");
         sb.append("  'use strict';\n");
         sb.append("\n");
-        sb.append("  var VERSION = '2.7-launcher';\n");
+        sb.append("  var VERSION = '2.8-launcher';\n");
         sb.append("  if (window.__museAutoApprove && window.__museAutoApprove.version === VERSION) {\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -146,6 +146,12 @@ public final class AutoApproveHelper {
         sb.append("    }, ms);\n");
         sb.append("    pendingTimers.add(id);\n");
         sb.append("    return id;\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  var lastScanLogAt = 0;\n");
+        sb.append("  var lastScanSig = '';\n");
+        sb.append("  function diagLog(msg) {\n");
+        sb.append("    try { if (window.__museDiagLog) window.__museDiagLog('autoapprove', '[autoapprove] ' + msg); } catch (e) {}\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function norm(s) {\n");
@@ -968,6 +974,7 @@ public final class AutoApproveHelper {
         sb.append("\n");
         sb.append("    st.awaitingVerify = true;\n");
         sb.append("    st.clicks += 1;\n");
+        sb.append("    diagLog('click kind=' + kind + ' text=' + (textOf(el) || norm(el.getAttribute('aria-label') || '')).slice(0, 60) + ' clicks=' + st.clicks + ' url=' + location.pathname);\n");
         sb.append("    lastClickAt = Date.now();\n");
         sb.append("    totalClicks += 1;\n");
         sb.append("    var arrowRect = null;\n");
@@ -1287,6 +1294,12 @@ public final class AutoApproveHelper {
         sb.append("    try {\n");
         sb.append("      var candidates = allCandidates();\n");
         sb.append("      var p1 = findP1Targets(candidates);\n");
+        sb.append("      var scanSig = 'cand=' + candidates.length + ' p1=' + p1.length;\n");
+        sb.append("      if (scanSig !== lastScanSig || Date.now() - lastScanLogAt >= 30000) {\n");
+        sb.append("        if (p1.length) diagLog('found-card p1 text=' + textOf(p1[0]).slice(0, 60));\n");
+        sb.append("        diagLog('scan ' + scanSig + ' hidden=' + (document.visibilityState === 'hidden') + ' bg=' + allowBackground);\n");
+        sb.append("        lastScanSig = scanSig; lastScanLogAt = Date.now();\n");
+        sb.append("      }\n");
         sb.append("      if (p1.length) { attemptP1(p1[0]); return; }\n");
         sb.append("      if (hasPendingP1(candidates)) return;\n");
         sb.append("      if (Date.now() < menuOpenUntil) return;\n");
@@ -1363,6 +1376,7 @@ public final class AutoApproveHelper {
         sb.append("      return;\n");
         sb.append("    }\n");
         sb.append("    running = true;\n");
+        sb.append("    diagLog('start bg=' + allowBackground + ' version=' + VERSION);\n");
         sb.append("    try {\n");
         sb.append("      observer = new MutationObserver(onMutations);\n");
         sb.append("      observer.observe(document.documentElement, {\n");
@@ -1378,6 +1392,7 @@ public final class AutoApproveHelper {
         sb.append("\n");
         sb.append("  function stop() {\n");
         sb.append("    if (!running) return;\n");
+        sb.append("    diagLog('stop totalClicks=' + totalClicks + ' rpcApprovals=' + rpcApprovals);\n");
         sb.append("    running = false;\n");
         sb.append("    allowBackground = false;\n");
         sb.append("    arrowChainActive = false;\n");
