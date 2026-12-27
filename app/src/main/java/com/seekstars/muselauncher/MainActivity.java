@@ -217,6 +217,9 @@ public class MainActivity extends AppCompatActivity {
     private ImageView shieldIcon;
     private TextView drawerFootnote;
     private FrameLayout webContainer;
+    // GeckoView 内核（全功能适配）：默认启用，WebView 代码保留作回滚/插件沙箱
+    private static final boolean USE_GECKO = true;
+    private GeckoEngine geckoEngine;
     private View emptyState;
     private TextView emptyTile;
     private TextView emptyTitle;
@@ -545,6 +548,7 @@ public class MainActivity extends AppCompatActivity {
         shieldIcon = findViewById(R.id.shieldIcon);
         drawerFootnote = findViewById(R.id.drawerFootnote);
         webContainer = findViewById(R.id.webContainer);
+        if (USE_GECKO) initGeckoEngine();
         errorOverlay = findViewById(R.id.errorOverlay);
         errorTile = findViewById(R.id.errorTile);
         errorTitle = findViewById(R.id.errorTitle);
@@ -2254,6 +2258,11 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void syncThemeCookie(long accountId) {
+        if (USE_GECKO && geckoEngine != null) {
+            geckoEngine.eval(accountId,
+                    ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
+            return;
+        }
         try {
             CookieManager cm = getCookieManagerForAccount(accountId);
             if (cm == null) return;
@@ -2406,13 +2415,375 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- WebView（每账号独立实例） ----------
 
+    // ---------- GeckoView 内核集成 ----------
+
+    /**
+     * WebView 句柄适配器：现有账号池/切换/探针/燃料/池逻辑以 WebView 为句柄，
+     * Gecko 模式下句柄不加载页面（INVISIBLE），导航/eval/返回全部转发 GeckoEngine。
+     * 这样 111 处 evaluateJavascript 与各桥调用点零改动走扩展通道。
+     */
+    private final class GeckoHandleWebView extends WebView {
+        final long accountId;
+
+        GeckoHandleWebView(long accountId) {
+            super(MainActivity.this);
+            this.accountId = accountId;
+            super.setVisibility(View.INVISIBLE);
+        }
+
+        @Override
+        public void setVisibility(int visibility) {
+            super.setVisibility(View.INVISIBLE);
+            if (geckoEngine != null) geckoEngine.view().bringToFront();
+        }
+
+        @Override
+        public void bringToFront() {
+            if (geckoEngine != null) geckoEngine.view().bringToFront();
+        }
+
+        @Override
+        public boolean requestFocus(int direction, android.graphics.Rect previouslyFocusedRect) {
+            return geckoEngine != null && geckoEngine.view().requestFocus(direction, previouslyFocusedRect);
+        }
+
+        @Override
+        public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
+            if (geckoEngine != null && script != null) {
+                geckoEngine.eval(accountId, script, resultCallback);
+            } else if (resultCallback != null) {
+                resultCallback.onReceiveValue("null");
+            }
+        }
+
+        @Override
+        public void loadUrl(String url) {
+            if (geckoEngine == null || url == null) return;
+            if ("about:blank".equals(url)) return; // destroyWebView 清理动作，session 关闭由 destroy() 处理
+            geckoEngine.loadUri(accountId, url);
+        }
+
+        @Override
+        public String getUrl() {
+            return geckoEngine != null ? geckoEngine.urlFor(accountId) : null;
+        }
+
+        @Override
+        public String getTitle() {
+            return geckoEngine != null ? geckoEngine.titleFor(accountId) : null;
+        }
+
+        @Override
+        public boolean canGoBack() {
+            return geckoEngine != null && accountId == geckoEngine.currentAccountId()
+                    && geckoEngine.canGoBack();
+        }
+
+        @Override
+        public boolean canGoForward() {
+            return geckoEngine != null && accountId == geckoEngine.currentAccountId()
+                    && geckoEngine.canGoForward();
+        }
+
+        @Override
+        public void goBack() {
+            if (geckoEngine != null) geckoEngine.handleBack();
+        }
+
+        @Override
+        public void goForward() {
+            if (geckoEngine != null) geckoEngine.goForward();
+        }
+
+        @Override
+        public void reload() {
+            if (geckoEngine != null) geckoEngine.reload();
+        }
+
+        @Override
+        public void stopLoading() {
+            // Gecko 无对应公开 API（session.stop 存在但会打断接管长连接），降级为 no-op
+        }
+
+        @Override
+        public void onResume() {
+            if (geckoEngine != null) geckoEngine.setActive(accountId, true);
+        }
+
+        @Override
+        public void onPause() {
+            if (geckoEngine != null && accountId != geckoEngine.currentAccountId()) {
+                geckoEngine.setActive(accountId, false);
+            }
+        }
+
+        @Override
+        public void destroy() {
+            if (geckoEngine != null) geckoEngine.closeAccount(accountId);
+            super.destroy();
+        }
+    }
+
+    private void initGeckoEngine() {
+        geckoEngine = new GeckoEngine(this, webContainer, new GeckoEngine.Host() {
+            @Override
+            public void onGeckoProgress(long accountId, int progress) {
+                if (accountId == store.getCurrentId()) updatePageLoadProgress(progress);
+            }
+
+            @Override
+            public void onGeckoTitle(long accountId, String title) {
+                // 标题暂无 UI 消费（通知探针在页面内），保留日志面
+            }
+
+            @Override
+            public void onGeckoUrl(long accountId, String url) {
+                onWebViewPoolUrlChanged(accountId, url);
+                if (accountId == store.getCurrentId()) updateBackToMuseButton();
+            }
+
+            @Override
+            public void onGeckoFullScreen(boolean fullScreen) {
+                if (fullScreen) enterFullscreen();
+                else exitFullscreen();
+            }
+
+            @Override
+            public void onGeckoPageStop(long accountId, boolean success) {
+                onGeckoPageFinished(accountId, success);
+            }
+
+            @Override
+            public void onBridgeEvent(long accountId, String name, String method,
+                                      org.json.JSONArray args) {
+                dispatchGeckoBridgeEvent(accountId, name, method, args);
+            }
+
+            @Override
+            public void onDownload(long accountId, String url, String filename,
+                                   String mime, String referrer) {
+                // filename 可能是 content-disposition 或文件名，统一作 cd 传入复用解析
+                WebView handle = webViews != null ? webViews.get(accountId) : null;
+                handleWebDownload(handle, accountId, url, null, filename, mime);
+            }
+
+            @Override
+            public void onSessionCrash(long accountId) {
+                mainHandler.postDelayed(() -> {
+                    if (isFinishing() || isDestroyed() || geckoEngine == null) return;
+                    Account a = store != null ? store.findById(accountId) : null;
+                    if (a == null || a.hibernated) return;
+                    DiagLog.log("[gecko]", "rebuild crashed session acct=" + accountId);
+                    geckoEngine.closeAccount(accountId);
+                    webLoaded.put((int) accountId, false);
+                    if (accountId == store.getCurrentId()) {
+                        geckoEngine.activateAccount(accountId, START_URL,
+                                collectProtectedWebViewAccountIds());
+                    }
+                }, 800L);
+            }
+        }, resolveWebViewCapacity());
+        geckoEngine.ensureStarted();
+        DiagLog.log("[gecko]", "engine init (USE_GECKO)");
+    }
+
+    private WebView getOrCreateGeckoHandle(final Account a, final String initialUrl,
+                                           final boolean forceProxyReset) {
+        if (geckoEngine == null) initGeckoEngine();
+        GeckoHandleWebView handle = new GeckoHandleWebView(a.id);
+        handle.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (webContainer != null) webContainer.addView(handle);
+        webViews.put(a.id, handle);
+        // 代理先行：切中继上游 + 扩展 proxy.onRequest 指向中继，再激活 session 加载
+        geckoEngine.applyProxy(a.id, a.proxy, forceProxyReset);
+        String targetUrl = (initialUrl != null && !initialUrl.trim().isEmpty())
+                ? initialUrl.trim() : START_URL;
+        loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
+        boolean created = geckoEngine.activateAccount(a.id, targetUrl,
+                collectProtectedWebViewAccountIds());
+        if (!created && forceProxyReset) {
+            geckoEngine.loadUri(a.id, targetUrl);
+        }
+        geckoEngine.view().bringToFront();
+        return handle;
+    }
+
+    /** Gecko 页面加载完成：复刻 WebView onPageFinished 的脚本注入与 UI 收尾。 */
+    private void onGeckoPageFinished(long accountId, boolean success) {
+        WebView handle = webViews != null ? webViews.get(accountId) : null;
+        String url = geckoEngine != null ? geckoEngine.urlFor(accountId) : null;
+        webLoaded.put((int) accountId, true);
+        Long st = loadStartAt.get((int) accountId);
+        if (st != null) {
+            DiagLog.log("page", "gecko finished acct=" + accountId
+                    + " cost_ms=" + (SystemClock.uptimeMillis() - st)
+                    + " success=" + success + " url=" + DiagLog.safeUrl(url));
+            loadStartAt.remove((int) accountId);
+        }
+        if (handle == null) return;
+        if (MuseUrlHelper.isMusePage(url)) {
+            handle.evaluateJavascript(ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
+            if (isNetworkPoolAutoApproveRequired(accountId)) {
+                handle.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
+            } else if (autoApproveLevel > AutoApproveHelper.LEVEL_OFF) {
+                handle.evaluateJavascript(AutoApproveHelper.buildSyncScript(autoApproveLevel), null);
+            }
+            if (taskBoardEnabled) {
+                handle.evaluateJavascript(TaskProbeHelper.buildStartScript(), null);
+            }
+            if (systemNotificationsEnabled) {
+                handle.evaluateJavascript(NotificationProbeHelper.buildStartScript(), null);
+            }
+            onWebViewPoolPageFinished(handle, accountId, url);
+            if (pendingNetProvisionAccountId == accountId && pendingNetProvisionAction != null) {
+                Runnable act = pendingNetProvisionAction;
+                pendingNetProvisionAccountId = -1L;
+                pendingNetProvisionAction = null;
+                mainHandler.postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed()) act.run();
+                }, 1400L);
+            }
+            List<Runnable> readyCbs = pendingNetReadyCallbacks.remove(accountId);
+            if (readyCbs != null && !readyCbs.isEmpty()) {
+                mainHandler.postDelayed(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    for (Runnable cb : readyCbs) {
+                        if (cb != null) cb.run();
+                    }
+                }, 1400L);
+            }
+            if (mergedPools == null || mergedPools.findPoolForAccount(accountId) == null) {
+                mainHandler.postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed() && webViews.get(accountId) == handle) {
+                        handle.evaluateJavascript(
+                                AccountProfileSyncHelper.buildStandaloneQuotaProbeScript(
+                                        store.getSubscriptionActionId()), null);
+                    }
+                }, 1400L);
+            }
+            if (pendingProfileSyncAccountId == accountId) {
+                pendingProfileSyncAccountId = -1L;
+                mainHandler.postDelayed(() -> executeOnlineProfileSyncOnWebView(handle, accountId), 900L);
+            }
+            if ((activePlugin != null && accountId == activeFuelAccountId && !isPluginUsingDemoFuel())
+                    || textChannelRouter.isProtected(accountId)) {
+                handle.evaluateJavascript(MuseFuelHelper.buildFuelBridgeScript(), null);
+            }
+        }
+        handle.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
+        if (accountId != store.getCurrentId()) return;
+        hideErrorOverlay();
+        updateBackToMuseButton();
+        long elapsed = SystemClock.uptimeMillis() - splashShownAt;
+        if (webContainer != null) {
+            webContainer.postDelayed(hideSplashRunnable, Math.max(0, MIN_SPLASH_MS - elapsed));
+        }
+        if (MuseUrlHelper.isMusePage(url)) {
+            refreshLogged(false);
+        }
+    }
+
+    /** 扩展桥事件分发到原有 JavascriptInterface 桥类（参数按位置映射）。 */
+    private void dispatchGeckoBridgeEvent(long accountId, String name, String method,
+                                          org.json.JSONArray args) {
+        try {
+            switch (name) {
+                case "MuseTask":
+                    if ("onTaskEvent".equals(method)) {
+                        new MuseTaskBridge(accountId).onTaskEvent(args.optString(0));
+                    }
+                    break;
+                case "MuseNotify":
+                    if ("onNotifyEvent".equals(method)) {
+                        new MuseNotifyBridge(accountId).onNotifyEvent(args.optString(0));
+                    }
+                    break;
+                case "MuseFuelNative":
+                    if ("onFuelEvent".equals(method)) {
+                        new MuseFuelNativeBridge(accountId).onFuelEvent(args.optString(0));
+                    }
+                    break;
+                case "MuseDownload": {
+                    MuseDownloadBridge bridge = new MuseDownloadBridge();
+                    switch (method) {
+                        case "onBegin":
+                            bridge.onBegin(args.optString(0), args.optString(1),
+                                    args.optString(2), args.optLong(3));
+                            break;
+                        case "onChunk":
+                            bridge.onChunk(args.optString(0), args.optString(1));
+                            break;
+                        case "onEnd":
+                            bridge.onEnd(args.optString(0));
+                            break;
+                        case "onFetchFailed":
+                            bridge.onFetchFailed(args.optString(0), args.optString(1));
+                            break;
+                        default:
+                            break;
+                    }
+                    break;
+                }
+                case "MusePool": {
+                    MusePoolBridge bridge = new MusePoolBridge(accountId);
+                    switch (method) {
+                        case "onPoolEvent":
+                            bridge.onPoolEvent(args.optString(0));
+                            break;
+                        case "onMediaBegin":
+                            bridge.onMediaBegin(args.optString(0), args.optString(1),
+                                    args.optString(2), args.optString(3));
+                            break;
+                        case "onMediaChunk":
+                            bridge.onMediaChunk(args.optString(0), args.optString(1));
+                            break;
+                        case "onMediaEnd":
+                            bridge.onMediaEnd(args.optString(0), args.optBoolean(1));
+                            break;
+                        case "onHandoffStreamConsumed":
+                            bridge.onHandoffStreamConsumed(args.optString(0));
+                            break;
+                        case "onHandoffRevealReady":
+                            bridge.onHandoffRevealReady(args.optString(0));
+                            break;
+                        case "onProfileSync":
+                            bridge.onProfileSync(args.optString(0));
+                            break;
+                        case "onStandaloneQuota":
+                            bridge.onStandaloneQuota(args.optString(0));
+                            break;
+                        default:
+                            break;
+                    }
+                    break;
+                }
+                default:
+                    DiagLog.log("[gecko]", "unknown bridge " + name + "." + method);
+                    break;
+            }
+        } catch (Exception e) {
+            DiagLog.log("[gecko]", "bridge dispatch FAILED " + name + "." + method
+                    + " " + e.getClass().getSimpleName());
+        }
+    }
+
     private WebView getOrCreateWebView(final Account a) {
         return getOrCreateWebView(a, START_URL, false);
     }
 
     private WebView getOrCreateWebView(final Account a, final String initialUrl, final boolean forceProxyReset) {
         WebView wv = webViews.get(a.id);
-        if (wv != null) return wv;
+        if (wv != null) {
+            if (USE_GECKO && geckoEngine != null) {
+                geckoEngine.applyProxy(a.id, a.proxy, forceProxyReset);
+                geckoEngine.activateAccount(a.id, START_URL,
+                        collectProtectedWebViewAccountIds());
+                geckoEngine.view().bringToFront();
+            }
+            return wv;
+        }
+        if (USE_GECKO) return getOrCreateGeckoHandle(a, initialUrl, forceProxyReset);
 
         wv = new WebView(this);
         wv.setLayoutParams(new FrameLayout.LayoutParams(
@@ -2864,7 +3235,11 @@ public class MainActivity extends AppCompatActivity {
         toast(getString(R.string.toast_diag_collecting));
         String extra = "current_account_proxy=" + diagProxySummary()
                 + "\nwebview_pool_size=" + (webViews != null ? webViews.snapshot().size() : -1)
-                + "\nmulti_profile_supported=" + multiProfileSupported;
+                + "\nmulti_profile_supported=" + multiProfileSupported
+                + "\nengine=" + (USE_GECKO ? "geckoview-162" : "webview")
+                + (USE_GECKO && geckoEngine != null
+                        ? "\ngecko_url=" + DiagLog.safeUrl(geckoEngine.urlFor(store.getCurrentId()))
+                        : "");
         DiagLog.log("diag", "export requested");
         DiagLog.buildReport(this, currentWebView, extra, report -> {
             if (android.os.Environment.isExternalStorageManager()) {
@@ -3311,6 +3686,10 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
+        if (USE_GECKO && geckoEngine != null
+                && geckoEngine.onRequestPermissionsResult(requestCode, permissions, grantResults)) {
+            return;
+        }
         if (requestCode == REQ_POST_NOTIFICATIONS) {
             Runnable refresh = pendingRefreshNotifyCard;
             pendingRefreshNotifyCard = null;
@@ -3421,6 +3800,10 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (USE_GECKO && geckoEngine != null
+                && geckoEngine.onActivityResult(requestCode, resultCode, data)) {
+            return;
+        }
         if (requestCode == REQ_FILE && fileCallback != null) {
             boolean cameraReady = pendingCameraFile != null
                     && pendingCameraFile.exists()
@@ -3725,6 +4108,10 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (geckoEngine != null) {
+            geckoEngine.destroy();
+            geckoEngine = null;
+        }
         exitCustomFullscreenVideo();
         cancelNetworkProvisioning(false);
         cancelNetworkUnpair(false);
@@ -4198,6 +4585,9 @@ public class MainActivity extends AppCompatActivity {
         WebDownloadSession session = activeWebDownloads.remove(token);
         if (session != null) {
             session.cancelled = true;
+            if (USE_GECKO && geckoEngine != null) {
+                geckoEngine.notifyDownloadCancelled(session.accountId, token);
+            }
             downloadExecutor.execute(() -> {
                 if (session.pending != null) {
                     session.pending.abort();
@@ -5281,6 +5671,15 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleBackNavigation() {
+        if (USE_GECKO && geckoEngine != null
+                && customFullscreenView == null
+                && !(activePlugin != null && pluginOverlay != null
+                        && pluginOverlay.getVisibility() == View.VISIBLE)
+                && !(drawerLayout != null && drawerContent != null
+                        && drawerLayout.isDrawerOpen(drawerContent))
+                && geckoEngine.handleBack()) {
+            return;
+        }
         // [fix] diag4: 弹窗子 WebView 优先处理返回（能后退则后退，否则关闭回收）
         if (!transientPopups.isEmpty()) {
             WebView popup = null;
@@ -5615,6 +6014,9 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void deleteAccount(long id) {
+        if (USE_GECKO && geckoEngine != null) {
+            geckoEngine.deleteAccountData(id);
+        }
         Account a = store.findById(id);
         if (a == null) return;
         if (!store.remove(id)) {
@@ -5668,6 +6070,32 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void refreshLogged(boolean force) {
+        if (USE_GECKO && geckoEngine != null) {
+            long nowMs = SystemClock.uptimeMillis();
+            if (!force && lastLoggedProbeAt > 0
+                    && (nowMs - lastLoggedProbeAt) < ResourcePolicy.LOGGED_PROBE_THROTTLE_MS) {
+                return;
+            }
+            lastLoggedProbeAt = nowMs;
+            // cookie storeId 与 contextId 映射未真机验证：当前账号探测准确，
+            // 后台账号可能取到默认 store 结果（降级标注，见 GeckoEngine.cookiesHeader）
+            for (Account a : store.all()) {
+                if (a.hibernated) continue;
+                final Account acct = a;
+                geckoEngine.cookiesHeader(START_URL, header -> {
+                    boolean logged = header != null && header.contains(AUTH_COOKIE_MARKER);
+                    if (logged != acct.logged) {
+                        acct.logged = logged;
+                        mainHandler.post(() -> {
+                            if (editId == -1 && confirmDelId == -1 && editPoolId == null) {
+                                renderAccounts();
+                            }
+                        });
+                    }
+                });
+            }
+            return;
+        }
         long now = SystemClock.uptimeMillis();
         if (!force && lastLoggedProbeAt > 0
                 && (now - lastLoggedProbeAt) < ResourcePolicy.LOGGED_PROBE_THROTTLE_MS) {
