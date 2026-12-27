@@ -4,6 +4,8 @@
     <string name="drawer_title">Muse Accounts</string>
     <string name="accounts_count_fmt">%d accounts · Isolated</string>
     <string name="add_account">Add Muse Account</string>
+    <string name="btn_keepalive_on">KeepAlive On</string>
+    <string name="btn_keepalive_off">KeepAlive Off</string>
     <string name="add_account_sub">Open a new isolated private muse.ai session</string>
     <string name="drawer_footnote">Each account uses a fully isolated storage environment. Sessions persist independently with no shared data.</string>
     <string name="drawer_footnote_short">Isolated storage per account</string>
