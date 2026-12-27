@@ -439,6 +439,125 @@
     }
   }
 
+  // gecko22: captureTab 不通时的安全降级。只读本 tab DOM 文本/状态，
+  // 在隔离世界 canvas 生成预览卡；图内与 native 角标都明确写
+  // 「DOM 预览 · 非截图」，不假装截图实时。文本只进本地预览图，
+  // 不写 diag 日志；不挂 session、不改 current/focus。
+  var captureTabNextTryAt = 0;
+  var captureTabLastError = "";
+  function domPreviewDataUrl(captureError) {
+    var W = 480, H = 288;
+    var canvas = document.createElement("canvas");
+    canvas.width = W; canvas.height = H;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("dom-preview-no-2d-context");
+    var root = document.documentElement;
+    var dark = !!(root && root.classList && root.classList.contains("dark"));
+    if (!dark && root && root.classList && !root.classList.contains("light")) {
+      try {
+        var bg = getComputedStyle(document.body || root).backgroundColor || "";
+        var m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (m) dark = (0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]) < 128;
+      } catch (e) {}
+    }
+    var colors = dark
+      ? { bg: "#121316", card: "#1D1F24", text: "#E9EBEE", muted: "#9AA1AB",
+          line: "#2A2E36", badge: "#7C4A03", badgeText: "#FFE1A8" }
+      : { bg: "#FCFCFC", card: "#FFFFFF", text: "#17191E", muted: "#5F6672",
+          line: "#DCE1E8", badge: "#FFF1D6", badgeText: "#8A5A00" };
+    ctx.fillStyle = colors.bg; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = colors.card; ctx.fillRect(14, 14, W - 28, H - 28);
+    ctx.strokeStyle = colors.line; ctx.strokeRect(14.5, 14.5, W - 29, H - 29);
+    // 顶部降级徽标
+    ctx.fillStyle = colors.badge;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(26, 24, 150, 24, 12);
+    else ctx.rect(26, 24, 150, 24);
+    ctx.fill();
+    ctx.fillStyle = colors.badgeText;
+    ctx.font = "bold 13px sans-serif";
+    ctx.fillText("DOM 预览 · 非截图", 38, 41);
+    ctx.fillStyle = colors.muted;
+    ctx.font = "12px sans-serif";
+    var time = new Date().toLocaleTimeString([], { hour12: false });
+    ctx.fillText(time, W - 82, 41);
+
+    var clean = function (s, max) {
+      return String(s || "").replace(/\s+/g, " ").trim().slice(0, max || 4000);
+    };
+    var wrap = function (text, x, y, maxW, lineH, maxLines) {
+      var chars = Array.from(String(text || ""));
+      var line = "", lines = 0;
+      for (var i = 0; i < chars.length && lines < maxLines; i++) {
+        var next = line + chars[i];
+        if (line && ctx.measureText(next).width > maxW) {
+          ctx.fillText(line, x, y + lines * lineH);
+          lines++; line = chars[i];
+        } else line = next;
+      }
+      if (line && lines < maxLines) {
+        ctx.fillText(line, x, y + lines * lineH);
+        lines++;
+      }
+      return y + lines * lineH;
+    };
+    ctx.fillStyle = colors.text;
+    ctx.font = "bold 19px sans-serif";
+    var y = wrap(clean(document.title || location.hostname || "Muse", 120),
+      26, 76, W - 52, 24, 2);
+    // 状态信号：只判存在性，不记录页面文本到日志。
+    var btnText = "";
+    try {
+      var btns = document.querySelectorAll("button,[role='button']");
+      for (var bi = 0; bi < Math.min(btns.length, 240); bi++) {
+        btnText += " " + clean(btns[bi].textContent, 40) + " " +
+          clean(btns[bi].getAttribute && btns[bi].getAttribute("aria-label"), 40);
+      }
+    } catch (e) {}
+    var states = [];
+    if (/停止|stop generating|stop response/i.test(btnText)) states.push("生成中");
+    if (/需要审核|允许|approve|allow/i.test(btnText)) states.push("待审核");
+    if (document.querySelector("textarea,[contenteditable='true'],[role='textbox']")) {
+      states.push("可输入");
+    }
+    states.push(document.visibilityState || "visible");
+    states.push(document.readyState || "");
+    ctx.fillStyle = colors.muted;
+    ctx.font = "13px sans-serif";
+    y = wrap(states.filter(Boolean).join(" · ") + " · " + safeUrl(location.href),
+      26, y + 8, W - 52, 18, 2);
+    var main = document.querySelector("main,[role='main'],article") || document.body;
+    var bodyText = "";
+    try {
+      // 有界遍历文本节点（跳 script/style），只留尾部最新内容，
+      // 避免每秒 innerText 全页布局或 textContent 拼超大字符串。
+      var walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+      var node, seen = 0;
+      while ((node = walker.nextNode()) && seen < 3000) {
+        seen++;
+        var parent = node.parentElement;
+        var tag = parent && parent.tagName;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") continue;
+        var piece = clean(node.nodeValue, 500);
+        if (!piece) continue;
+        bodyText += (bodyText ? " " : "") + piece;
+        if (bodyText.length > 3600) bodyText = bodyText.slice(-2400);
+      }
+    } catch (e) {
+      bodyText = clean(main && main.textContent, 2400);
+    }
+    if (bodyText.length > 1800) bodyText = "…" + bodyText.slice(-1800);
+    ctx.fillStyle = colors.text;
+    ctx.font = "14px sans-serif";
+    wrap(bodyText || "页面文本暂不可读", 26, Math.min(y + 16, 150),
+      W - 52, 20, 5);
+    ctx.fillStyle = colors.muted;
+    ctx.font = "11px sans-serif";
+    wrap("captureTab 失败后降级：" + clean(captureError, 110),
+      26, H - 28, W - 52, 14, 1);
+    return canvas.toDataURL("image/jpeg", 0.72);
+  }
+
   // native -> 隔离世界（autoapprove-control）/ 页面或隔离 eval
   if (port) {
     port.onMessage.addListener(function (msg) {
@@ -505,26 +624,81 @@
           script: "window.__museCancelDownload&&window.__museCancelDownload(" +
             JSON.stringify(String(msg.token || "")) + ")" }, "*");
       } else if (msg.type === "capture-preview") {
-        // gecko20: native 要本账号实时帧。经 runtime 请求 background
-        // captureTab(sender.tab)，结果经 native port 回传（dataUrl）。
+        // gecko22: native 要本账号实时帧。只经 runtime 请求 background
+        // captureTab(sender.tab)；带当前视口 rect 供 ImageDetails 裁剪。
+        // captureTab 全失败则生成 DOM 预览卡（source=dom-fallback），
+        // 仍不挂 session、不改 current/focus。
         var capId = msg.id;
+        var capStarted = Date.now();
+        var rect = {
+          x: Math.max(0, Math.round(window.scrollX || 0)),
+          y: Math.max(0, Math.round(window.scrollY || 0)),
+          width: Math.max(0, Math.round(window.innerWidth || 0)),
+          height: Math.max(0, Math.round(window.innerHeight || 0))
+        };
         diag("realtime", "[realtime] capture-preview req id=" + capId +
-          " top=" + (window === window.top));
-        try {
-          browser.runtime.sendMessage({ type: "capture-tab" }).then(function (r) {
-            send({ type: "capture-preview-result", id: capId,
-              ok: !!(r && r.ok), dataUrl: (r && r.dataUrl) || "",
-              error: (r && r.error) || "", tabId: r ? r.tabId : -1,
+          " top=" + (window === window.top) +
+          " viewport=" + rect.width + "x" + rect.height +
+          " visibility=" + document.visibilityState);
+        var sendCapture = function (r, captureError, fromCooldown) {
+          if (r && r.ok && r.dataUrl) {
+            captureTabNextTryAt = 0;
+            captureTabLastError = "";
+            send({ type: "capture-preview-result", id: capId, ok: true,
+              source: "captureTab", dataUrl: r.dataUrl, error: "",
+              tabId: typeof r.tabId === "number" ? r.tabId : -1,
+              attempts: r.attempts || 0, url: safeUrl(location.href) });
+            return;
+          }
+          var err = String(captureError || (r && r.error) || "captureTab-failed")
+            .slice(0, 320);
+          if (!fromCooldown) {
+            captureTabLastError = err;
+            captureTabNextTryAt = Date.now() + 10000;
+          }
+          try {
+            var domUrl = domPreviewDataUrl(err);
+            diag("realtime", "[realtime] dom-preview ok id=" + capId +
+              " bytes~" + Math.round(domUrl.length * 3 / 4) +
+              " costMs=" + (Date.now() - capStarted) +
+              " captureError=" + err.slice(0, 180));
+            send({ type: "capture-preview-result", id: capId, ok: true,
+              source: "dom-fallback", dataUrl: domUrl, error: err,
+              tabId: r && typeof r.tabId === "number" ? r.tabId : -1,
+              attempts: r ? (r.attempts || 0) : 0,
               url: safeUrl(location.href) });
-          }, function (e) {
+          } catch (domErr) {
+            var domError = String(domErr && domErr.message || domErr).slice(0, 160);
+            diag("realtime", "[realtime] dom-preview FAILED id=" + capId +
+              " error=" + domError + " captureError=" + err.slice(0, 180));
             send({ type: "capture-preview-result", id: capId, ok: false,
-              dataUrl: "", error: String(e && e.message || e).slice(0, 160),
-              tabId: -1, url: safeUrl(location.href) });
-          });
+              source: "static", dataUrl: "",
+              error: err + " | dom:" + domError,
+              tabId: r && typeof r.tabId === "number" ? r.tabId : -1,
+              attempts: r ? (r.attempts || 0) : 0,
+              url: safeUrl(location.href) });
+          }
+        };
+        if (Date.now() < captureTabNextTryAt) {
+          // captureTab 刚全失败：10s 内直接 DOM 预览保 1s 更新，
+          // 避免每秒三级重试拖慢后台 tab；到期自动再试真截图。
+          diag("realtime", "[realtime] captureTab cooldown id=" + capId +
+            " retryInMs=" + (captureTabNextTryAt - Date.now()));
+          sendCapture(null, captureTabLastError || "captureTab-cooldown", true);
+          return;
+        }
+        try {
+          Promise.race([
+            browser.runtime.sendMessage({ type: "capture-tab", rect: rect }),
+            new Promise(function (_, reject) {
+              setTimeout(function () {
+                reject(new Error("capture-tab-message-timeout-3400ms"));
+              }, 3400);
+            })
+          ]).then(function (r) { sendCapture(r, ""); },
+            function (e) { sendCapture(null, e && e.message || e); });
         } catch (e) {
-          send({ type: "capture-preview-result", id: capId, ok: false,
-            dataUrl: "", error: String(e && e.message || e).slice(0, 160),
-            tabId: -1, url: safeUrl(location.href) });
+          sendCapture(null, e && e.message || e);
         }
       } else if (msg.type === "ping") {
         send({ type: "pong", url: safeUrl(location.href), top: window === window.top });
