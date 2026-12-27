@@ -109,23 +109,115 @@
           }
         });
       } else if (msg.type === "cookies-set") {
+        // gecko20: cookie-api 全部 ok=false（dark true/false 都失败）且旧版
+        // 吞掉 error。resolveStore 枚举不到时盲选 contextId 本身，若真实
+        // store 是 firefox-container-<ctx>，带错 storeId 的 set 直接 reject。
+        // 改全候选重试：枚举匹配 store -> 候选 store -> 默认 store；
+        // 每 store 再试 domain=.muse.ai / muse.ai / host-only 三变体，
+        // 继承已有 cookie 的 firstPartyDomain/partitionKey，写后 getAll
+        // 验证 theme 存在才算成功。每步 diag 记 store/domain/error。
         var list = msg.cookies || [];
-        var done = 0, failed = 0;
         if (!list.length) { send({ type: "cookies-set-result", id: msg.id, ok: true, count: 0 }); return; }
-        list.forEach(function (c) {
-          var d = { url: msg.url, name: c.name, value: c.value, path: c.path || "/" };
-          if (c.domain) d.domain = c.domain;
-          if (c.secure) d.secure = true;
-          if (c.httpOnly) d.httpOnly = true;
-          if (c.expirationDate) d.expirationDate = c.expirationDate;
-          if (storeId) d.storeId = storeId;
-          browser.cookies.set(d).then(function () {
-            if (++done + failed === list.length) send({ type: "cookies-set-result", id: msg.id, ok: failed === 0, count: done });
-          }, function () {
-            failed++;
-            if (done + failed === list.length) send({ type: "cookies-set-result", id: msg.id, ok: false, count: done });
-          });
+        var storeTries = [];
+        storeIds.forEach(function (id) {
+          if (msg.contextId && id.indexOf(msg.contextId) >= 0 &&
+              storeTries.indexOf(id) < 0) storeTries.push(id);
         });
+        storeCandidates(msg).forEach(function (id) {
+          if (storeTries.indexOf(id) < 0) storeTries.push(id);
+        });
+        storeTries.push(null);
+        var attempts = 0, lastErr = "", finished = false;
+        function finishSet(ok, usedStore, usedDomain) {
+          if (finished) return; finished = true;
+          diag("theme", "[theme] cookie-set done acct=" + msg.accountId +
+            " ok=" + ok + " store=" + (usedStore || "default") +
+            " domain=" + (usedDomain || "host-only") + " attempts=" + attempts +
+            (ok ? "" : " error=" + lastErr));
+          send({ type: "cookies-set-result", id: msg.id, ok: ok,
+            count: ok ? list.length : 0, error: ok ? "" : lastErr,
+            storeIdUsed: usedStore || "default",
+            domainUsed: usedDomain || "host-only", attempts: attempts,
+            stores: storesStr });
+        }
+        function tryStore(si) {
+          if (finished) return;
+          if (si >= storeTries.length) { finishSet(false, null, null); return; }
+          var sid = storeTries[si];
+          // 先查该 store 已有同名 cookie，继承分区字段
+          var q = { url: msg.url }; if (sid) q.storeId = sid;
+          browser.cookies.getAll(q).then(function (existing) {
+            tryDomain(si, sid, existing || [], 0);
+          }, function (e) {
+            diag("theme", "[theme] cookie-set preget acct=" + msg.accountId +
+              " store=" + (sid || "default") + " error=" +
+              String(e && e.message || e).slice(0, 120));
+            tryDomain(si, sid, [], 0);
+          });
+        }
+        function tryDomain(si, sid, existing, di) {
+          if (finished) return;
+          var domains = [".muse.ai", "muse.ai", null];
+          if (di >= domains.length) { tryStore(si + 1); return; }
+          var dom = domains[di];
+          var pending = list.length, failedHere = 0;
+          list.forEach(function (c) {
+            var d = { url: msg.url, name: c.name, value: c.value,
+              path: c.path || "/", sameSite: "lax" };
+            if (dom) d.domain = dom;
+            if (c.secure) d.secure = true;
+            if (c.httpOnly) d.httpOnly = true;
+            if (c.expirationDate) d.expirationDate = c.expirationDate;
+            if (sid) d.storeId = sid;
+            for (var i = 0; i < existing.length; i++) {
+              if (existing[i].name === c.name) {
+                if (existing[i].firstPartyDomain)
+                  d.firstPartyDomain = existing[i].firstPartyDomain;
+                if (existing[i].partitionKey)
+                  d.partitionKey = existing[i].partitionKey;
+                break;
+              }
+            }
+            attempts++;
+            browser.cookies.set(d).then(function (setCookie) {
+              if (!setCookie) {
+                failedHere++;
+                lastErr = "set-returned-null";
+                diag("theme", "[theme] cookie-set try acct=" + msg.accountId +
+                  " store=" + (sid || "default") + " domain=" + (dom || "host-only") +
+                  " name=" + c.name + " ok=false error=set-returned-null");
+              }
+              if (--pending === 0) afterDomain();
+            }, function (e) {
+              failedHere++;
+              lastErr = String(e && e.message || e).slice(0, 160);
+              diag("theme", "[theme] cookie-set try acct=" + msg.accountId +
+                " store=" + (sid || "default") + " domain=" + (dom || "host-only") +
+                " name=" + c.name + " ok=false error=" + lastErr);
+              if (--pending === 0) afterDomain();
+            });
+          });
+          function afterDomain() {
+            if (failedHere > 0) { tryDomain(si, sid, existing, di + 1); return; }
+            // 写后验证：该 store 能读回同名 cookie 才算真成功
+            var vq = { url: msg.url }; if (sid) vq.storeId = sid;
+            browser.cookies.getAll(vq).then(function (cookies) {
+              var names = (cookies || []).map(function (x) { return x.name; });
+              var okAll = list.every(function (c) {
+                return names.indexOf(c.name) >= 0;
+              });
+              diag("theme", "[theme] cookie-set verify acct=" + msg.accountId +
+                " store=" + (sid || "default") + " domain=" + (dom || "host-only") +
+                " ok=" + okAll + " names=[" + names.join(",").slice(0, 160) + "]");
+              if (okAll) finishSet(true, sid, dom);
+              else { lastErr = "verify-missing"; tryDomain(si, sid, existing, di + 1); }
+            }, function (e) {
+              lastErr = "verify-" + String(e && e.message || e).slice(0, 120);
+              tryDomain(si, sid, existing, di + 1);
+            });
+          }
+        }
+        tryStore(0);
       } else if (msg.type === "cookies-clear") {
         var cd = { url: msg.url };
         if (storeId) cd.storeId = storeId;
@@ -283,6 +375,34 @@
       });
     }
   } catch (e) { diag("download", "downloads listener FAILED " + e.message); }
+
+  // gecko20: 全账号实时小窗。content script 请求抓自己所在 tab，
+  // background 用 sender.tab.id 调 tabs.captureTab（可抓后台 tab，
+  // 不像 GeckoView.capturePixels 只能抓当前显示 session）。
+  // 失败把 error 原样回 content/native，再由 native 隐藏 GeckoView 兜底。
+  try {
+    browser.runtime.onMessage.addListener(function (msg, sender) {
+      if (!msg || msg.type !== "capture-tab") return;
+      var tabId = sender && sender.tab ? sender.tab.id : -1;
+      diag("realtime", "[realtime] captureTab req tab=" + tabId);
+      if (tabId < 0 || !browser.tabs || !browser.tabs.captureTab) {
+        return Promise.resolve({ ok: false, tabId: tabId,
+          error: "captureTab-unavailable tab=" + tabId });
+      }
+      return browser.tabs.captureTab(tabId,
+          { format: "jpeg", quality: 55 }).then(function (dataUrl) {
+        diag("realtime", "[realtime] captureTab ok tab=" + tabId +
+          " bytes~" + Math.round((dataUrl || "").length * 3 / 4));
+        return { ok: !!dataUrl, tabId: tabId, dataUrl: dataUrl || "",
+          error: dataUrl ? "" : "empty-dataUrl" };
+      }, function (e) {
+        var err = String(e && e.message || e).slice(0, 160);
+        diag("realtime", "[realtime] captureTab FAILED tab=" + tabId +
+          " error=" + err);
+        return { ok: false, tabId: tabId, error: err };
+      });
+    });
+  } catch (e) { diag("realtime", "[realtime] captureTab install FAILED " + e.message); }
 
   diag("background", "loaded");
 })();
