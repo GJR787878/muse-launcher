@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Muse 登录器</string>
+    <string name="app_name">Muse 登录器·诊断版</string>
     <string name="drawer_title">Muse 账号</string>
     <string name="accounts_count_fmt">%d 个账号 · 相互隔离</string>
     <string name="add_account">添加 Muse 账号</string>
@@ -92,6 +92,13 @@
     <string name="cd_add">新建账号环境</string>
     <string name="cd_fullscreen">全屏显示当前账号</string>
     <string name="cd_theme_to_light">切换到日间模式</string>
+    <string name="cd_diag_export">导出诊断日志</string>
+    <string name="toast_diag_collecting">正在收集诊断日志…</string>
+    <string name="toast_diag_need_permission">请授予所有文件访问权限，以导出到 11 目录</string>
+    <string name="toast_diag_pick_dir">请选择保存诊断日志的目录</string>
+    <string name="toast_diag_saved">诊断日志已导出：%1$s</string>
+    <string name="toast_diag_saved_saf">诊断日志已导出</string>
+    <string name="toast_diag_failed">诊断日志导出失败</string>
     <string name="cd_theme_to_dark">切换到夜间模式</string>
     <string name="toast_theme_light">已切换为日间模式</string>
     <string name="toast_theme_dark">已切换为夜间模式</string>
