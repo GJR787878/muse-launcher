@@ -64,6 +64,7 @@ import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebBackForwardList;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebHistoryItem;
 import android.webkit.WebResourceError;
@@ -194,6 +195,10 @@ public class MainActivity extends AppCompatActivity {
     private ImageButton btnFullscreen;
     private ImageButton btnRailAdd;
     private ImageButton btnDrawerThemeToggle;
+    private ImageButton btnDrawerDiagExport;
+    private ActivityResultLauncher<Intent> diagPermissionLauncher;
+    private ActivityResultLauncher<String> diagSafLauncher;
+    private String pendingDiagReport;
     private ImageButton btnCollapse;
     private LinearLayout railAvatars;
     private LinearLayout accountList;
@@ -483,6 +488,8 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        DiagLog.init(this);
+        DiagLog.log("app", "onCreate diag build");
         store = new AccountsStore(this);
         darkTheme = store.isDarkTheme();
         AppCompatDelegate.setDefaultNightMode(
@@ -520,6 +527,7 @@ public class MainActivity extends AppCompatActivity {
         btnFullscreen = findViewById(R.id.btnFullscreen);
         btnRailAdd = findViewById(R.id.btnRailAdd);
         btnDrawerThemeToggle = findViewById(R.id.btnDrawerThemeToggle);
+        btnDrawerDiagExport = findViewById(R.id.btnDrawerDiagExport);
         btnCollapse = findViewById(R.id.btnCollapse);
         railAvatars = findViewById(R.id.railAvatars);
         accountList = findViewById(R.id.accountList);
@@ -632,6 +640,34 @@ public class MainActivity extends AppCompatActivity {
                 });
         importPluginZipLauncher = registerForActivityResult(
                 new ActivityResultContracts.OpenDocument(), this::onPluginZipUriPicked);
+        diagPermissionLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(), result -> {
+                    String report = pendingDiagReport;
+                    if (report == null) return;
+                    if (android.os.Environment.isExternalStorageManager()) {
+                        pendingDiagReport = null;
+                        finishDiagExport(DiagLog.writeToShared11(report));
+                    } else {
+                        // 用户未授予所有文件访问：兜底走 SAF 让用户选目录（含 11 目录）
+                        toast(getString(R.string.toast_diag_pick_dir));
+                        try {
+                            diagSafLauncher.launch(DiagLog.exportFileName());
+                        } catch (Exception e) {
+                            pendingDiagReport = null;
+                            toast(getString(R.string.toast_diag_failed));
+                        }
+                    }
+                });
+        diagSafLauncher = registerForActivityResult(
+                new ActivityResultContracts.CreateDocument("text/plain"), uri -> {
+                    String report = pendingDiagReport;
+                    pendingDiagReport = null;
+                    if (uri != null && report != null) {
+                        boolean ok = DiagLog.writeToUri(this, uri, report);
+                        toast(ok ? getString(R.string.toast_diag_saved_saf)
+                                : getString(R.string.toast_diag_failed));
+                    }
+                });
         pluginManager = new PluginManager(getFilesDir());
         btnDrawerPlugins = findViewById(R.id.btnDrawerPlugins);
         drawerPluginsIcon = findViewById(R.id.drawerPluginsIcon);
@@ -700,6 +736,9 @@ public class MainActivity extends AppCompatActivity {
         btnCollapse.setOnClickListener(v -> drawerLayout.closeDrawer(drawerContent));
         btnThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
         btnDrawerThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
+        if (btnDrawerDiagExport != null) {
+            btnDrawerDiagExport.setOnClickListener(v -> exportDiagLog());
+        }
         btnRailAdd.setOnClickListener(v -> addAccount());
         btnAddAccount.setOnClickListener(v -> addAccount());
         findViewById(R.id.btnEmptyAdd).setOnClickListener(v -> addAccount());
@@ -2409,6 +2448,8 @@ public class MainActivity extends AppCompatActivity {
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                DiagLog.log("page", "started acct=" + a.id + " url=" + DiagLog.safeUrl(url));
+                loadStartAt.put((int) a.id, SystemClock.uptimeMillis());
                 if (webErrored.get((int) a.id, false)) {
                     // 新一次加载开始：清错误标记，失败会由 onReceivedError 重新置位
                     webErrored.put((int) a.id, false);
@@ -2439,6 +2480,10 @@ public class MainActivity extends AppCompatActivity {
                     Log.i("MusePerf", "load end id=" + a.id + " cost="
                             + (SystemClock.uptimeMillis() - st) + "ms errored="
                             + webErrored.get((int) a.id, false));
+                    DiagLog.log("page", "finished acct=" + a.id + " cost_ms="
+                            + (SystemClock.uptimeMillis() - st) + " errored="
+                            + webErrored.get((int) a.id, false)
+                            + " url=" + DiagLog.safeUrl(url));
                     loadStartAt.remove((int) a.id);
                 }
                 if (MuseUrlHelper.isMusePage(url)) {
@@ -2527,6 +2572,10 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         WebResourceError error) {
+                DiagLog.log("error", "acct=" + a.id + " main=" + request.isForMainFrame()
+                        + " code=" + error.getErrorCode() + " desc=" + error.getDescription()
+                        + " url=" + DiagLog.safeUrl(
+                                request.getUrl() != null ? request.getUrl().toString() : ""));
                 if (!request.isForMainFrame()) return;
                 webErrored.put((int) a.id, true);
                 Log.i("MusePerf", "load error id=" + a.id
@@ -2540,6 +2589,9 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                DiagLog.log("renderer", "gone acct=" + a.id + " did_crash="
+                        + (detail != null && detail.didCrash())
+                        + " url=" + DiagLog.safeUrl(view.getUrl()));
                 // M2: 渲染进程崩溃时销毁并重建该账号的 WebView，返回 true 拦截，避免拖垮整个应用。
                 // 账号的 Profile 数据不受影响，重建后仍是同一隔离环境（登录态保留）。
                 Long crashedId = null;
@@ -2580,9 +2632,30 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            android.webkit.WebResourceResponse errorResponse) {
+                DiagLog.log("http-error", "acct=" + a.id + " main=" + request.isForMainFrame()
+                        + " status=" + (errorResponse != null
+                                ? errorResponse.getStatusCode() : -1)
+                        + " url=" + DiagLog.safeUrl(
+                                request.getUrl() != null ? request.getUrl().toString() : ""));
+                super.onReceivedHttpError(view, request, errorResponse);
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler,
+                                           android.net.http.SslError error) {
+                DiagLog.log("ssl-error", "acct=" + a.id + " primary_error="
+                        + (error != null ? error.getPrimaryError() : -1)
+                        + " url=" + DiagLog.safeUrl(error != null ? error.getUrl() : ""));
+                super.onReceivedSslError(view, handler, error);
+            }
+
+            @Override
             public void onReceivedHttpAuthRequest(WebView view, HttpAuthHandler handler,
                                                   String host, String realm) {
                 // 代理 407 挑战兜底：本地转发层未启用时用账号代理中的账密应答
+                DiagLog.log("http-auth", "acct=" + a.id + " host=" + host);
                 Account latest = store != null ? store.findById(a.id) : a;
                 String[] creds = ProxyHelper.parseCredentials(latest != null ? latest.proxy : a.proxy);
                 if (creds != null) {
@@ -2596,6 +2669,10 @@ public class MainActivity extends AppCompatActivity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri u = request != null ? request.getUrl() : null;
                 if (u == null) return false;
+                if (!MuseUrlHelper.isWebViewInternalScheme(u.getScheme())) {
+                    DiagLog.log("nav", "acct=" + a.id + " external_scheme=" + u.getScheme()
+                            + " main=" + request.isForMainFrame());
+                }
                 // 放行 http/https 以及 about/blob/data/javascript（空间 iframe 与前端路由依赖）
                 if (MuseUrlHelper.isWebViewInternalScheme(u.getScheme())) return false;
                 if (!request.isForMainFrame()) return true;
@@ -2617,11 +2694,18 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog,
                                           boolean isUserGesture, Message resultMsg) {
+                DiagLog.log("window", "create acct=" + a.id + " dialog=" + isDialog
+                        + " user_gesture=" + isUserGesture
+                        + " from=" + DiagLog.safeUrl(view.getUrl()));
                 return handleCreateWindow(view, a.id, resultMsg);
             }
 
             @Override
             public void onPermissionRequest(PermissionRequest request) {
+                DiagLog.log("permission", "acct=" + a.id + " origin="
+                        + DiagLog.safeUrl(request.getOrigin() != null
+                                ? request.getOrigin().toString() : "")
+                        + " resources=" + java.util.Arrays.toString(request.getResources()));
                 runOnUiThread(() -> handleWebPermissionRequest(request));
             }
 
@@ -2654,6 +2738,7 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
+                DiagLog.log("custom-view", "show acct=" + a.id);
                 enterCustomFullscreenVideo(view, callback);
             }
 
@@ -2664,6 +2749,13 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
+                if (consoleMessage != null) {
+                    DiagLog.log("console", "acct=" + a.id + " "
+                            + consoleMessage.messageLevel() + " "
+                            + consoleMessage.message() + " ("
+                            + DiagLog.safeUrl(consoleMessage.sourceId())
+                            + ":" + consoleMessage.lineNumber() + ")");
+                }
                 if (BuildConfig.DEBUG && consoleMessage != null) {
                     Log.d("MuseConsole", consoleMessage.messageLevel() + ": "
                             + consoleMessage.message() + " (" + consoleMessage.sourceId()
@@ -2725,6 +2817,60 @@ public class MainActivity extends AppCompatActivity {
      * 使用绑定同一账号 Profile 的临时桥接 WebView 获取目标 URL 后在当前 WebView 打开，
      * 既不丢隔离态，也不会让 window.open 静默失效。
      */
+    /** 诊断版：导出诊断日志到 /storage/emulated/0/11/（无权限时申请，拒绝后 SAF 兜底）。 */
+    private void exportDiagLog() {
+        toast(getString(R.string.toast_diag_collecting));
+        String extra = "current_account_proxy=" + diagProxySummary()
+                + "\nwebview_pool_size=" + (webViews != null ? webViews.snapshot().size() : -1)
+                + "\nmulti_profile_supported=" + multiProfileSupported;
+        DiagLog.log("diag", "export requested");
+        DiagLog.buildReport(this, currentWebView, extra, report -> {
+            if (android.os.Environment.isExternalStorageManager()) {
+                finishDiagExport(DiagLog.writeToShared11(report));
+                return;
+            }
+            pendingDiagReport = report;
+            toast(getString(R.string.toast_diag_need_permission));
+            try {
+                Intent intent = new Intent(
+                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                diagPermissionLauncher.launch(intent);
+            } catch (Exception e) {
+                try {
+                    diagSafLauncher.launch(DiagLog.exportFileName());
+                } catch (Exception e2) {
+                    pendingDiagReport = null;
+                    toast(getString(R.string.toast_diag_failed));
+                }
+            }
+        });
+    }
+
+    private void finishDiagExport(String path) {
+        if (path != null) {
+            DiagLog.log("diag", "exported to " + path);
+            toast(getString(R.string.toast_diag_saved, path));
+        } else {
+            toast(getString(R.string.toast_diag_failed));
+        }
+    }
+
+    /** 当前账号代理模式摘要：只记 scheme 与是否有账密，不记地址与凭据。 */
+    private String diagProxySummary() {
+        try {
+            Account cur = store != null ? store.findById(store.getCurrentId()) : null;
+            if (cur == null) return "no-current-account";
+            String proxy = cur.proxy == null ? "" : cur.proxy.trim();
+            if (proxy.isEmpty()) return "system/direct";
+            String scheme = proxy.contains("://")
+                    ? proxy.substring(0, proxy.indexOf("://")) : "http";
+            return scheme + (ProxyHelper.parseCredentials(proxy) != null ? "+auth" : "");
+        } catch (Exception e) {
+            return "unknown";
+        }
+    }
+
     private boolean handleCreateWindow(final WebView parentView, long accountId, Message resultMsg) {
         if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
             return false;
@@ -2784,6 +2930,7 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                DiagLog.log("popup", "started url=" + DiagLog.safeUrl(url));
                 if (url != null && !url.isEmpty() && !"about:blank".equals(url)) {
                     routeTarget.accept(Uri.parse(url));
                 }
