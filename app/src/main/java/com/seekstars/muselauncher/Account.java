@@ -18,8 +18,10 @@ public class Account {
     public String proxy = "";
     /** 标签（侧栏可按标签搜索） */
     public List<String> tags = new ArrayList<>();
-    /** 登录态：运行时从 CookieManager 探测，不持久化 */
+    /** 登录态结论：cookie/DOM/额度任一强证据置真并持久化，重启先恢复再复核。 */
     public boolean logged;
+    /** 最近登录强证据墙钟时间：>0 证据时刻，0 旧版未知，-1 已判定登出清除。 */
+    public long loginEvidenceAtMs;
     /** 周额已用百分比（0~100，-1 表示尚未探测） */
     public int weeklyPercentUsed = -1;
     /** 周额重置时间戳（Unix 毫秒，0 表示未知） */
