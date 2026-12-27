@@ -188,6 +188,7 @@ public class MainActivity extends AppCompatActivity {
     private DrawerLayout drawerLayout;
     private View drawerContent;
     private View rail;
+    private int railWidthDp = 212;
     private View edgeSwipe;
     private View mainContentArea;
     private ImageButton btnRailExpand;
@@ -541,6 +542,7 @@ public class MainActivity extends AppCompatActivity {
         drawerLayout = findViewById(R.id.drawerLayout);
         drawerContent = findViewById(R.id.drawerContent);
         rail = findViewById(R.id.rail);
+        applyRailWidth();
         edgeSwipe = findViewById(R.id.edgeSwipe);
         mainContentArea = findViewById(R.id.mainContentArea);
         btnRailExpand = findViewById(R.id.btnRailExpand);
@@ -1234,6 +1236,38 @@ public class MainActivity extends AppCompatActivity {
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         cachedThemedContext = null;
+        // 横竖屏/分屏切换时重算小窗栏宽并按新宽重排预览高度
+        applyRailWidth();
+        if (store != null && railAvatars != null && accountList != null) renderAccounts();
+    }
+
+    /** gecko10 小窗栏加宽、右侧主区相应收窄：横屏/平板 204~220dp，
+     *  竖屏手机按屏宽 50%（172~200dp）避免主区被压太小。 */
+    private void applyRailWidth() {
+        if (rail == null) return;
+        int screenDp = getResources().getConfiguration().screenWidthDp;
+        if (screenDp <= 0) {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            screenDp = Math.round(dm.widthPixels / dm.density);
+        }
+        int w;
+        if (screenDp >= 900) w = 220;
+        else if (screenDp >= 640) w = 212;
+        else if (screenDp >= 520) w = 204;
+        else w = Math.max(172, Math.min(200, Math.round(screenDp * 0.50f)));
+        railWidthDp = w;
+        ViewGroup.LayoutParams lp = rail.getLayoutParams();
+        if (lp != null && lp.width != dp(w)) {
+            lp.width = dp(w);
+            rail.setLayoutParams(lp);
+        }
+        DiagLog.log("[layout]", "rail=" + w + "dp screen=" + screenDp
+                + "dp main~=" + Math.max(0, screenDp - w) + "dp previewH=" + previewHeightDp() + "dp");
+    }
+
+    /** 小窗预览高：(栏宽 - 列表 padding 16 - 卡 padding 12) * 0.6 */
+    private int previewHeightDp() {
+        return Math.round((railWidthDp - 28) * 0.6f);
     }
 
     private void setDarkTheme(boolean dark, boolean showToast) {
@@ -6858,9 +6892,8 @@ public class MainActivity extends AppCompatActivity {
         clp.topMargin = dp(3);
         clp.bottomMargin = dp(3);
         card.setLayoutParams(clp);
-        // 栏宽 172 - 列表 padding 16 - 卡 padding 12 = 144，高度 144*0.6≈86
         card.addView(makeAccountPreview(tc, a), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(86)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(previewHeightDp())));
         TextView status = new TextView(this);
         String st = getString(a.logged ? R.string.status_logged : R.string.status_not_logged);
         SpannableString ss = new SpannableString("\u25CF  " + a.name + " · " + st);
@@ -7137,7 +7170,7 @@ public class MainActivity extends AppCompatActivity {
         topRow.addView(makeIconBtn(tc, R.drawable.ic_more, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_more_actions), v -> showAccountRowMenu(v, a)));
         // gecko9 展开态恢复旧版列表：图标+名称+状态+额度条，不带小窗
-        // 预览（小窗只保留默认 172dp 栏）。
+        // 预览（小窗只保留默认小窗栏）。
         row.addView(topRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -12335,7 +12368,7 @@ public class MainActivity extends AppCompatActivity {
         clp.bottomMargin = dp(3);
         card.setLayoutParams(clp);
         card.addView(makeAccountPreview(tc, activeMember), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(86)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(previewHeightDp())));
         TextView status = new TextView(tc);
         status.setText(pool.name + " \u00D7" + members.size() + " · " + activeMember.name);
         status.setTextColor(ContextCompat.getColor(tc, R.color.text_primary));
