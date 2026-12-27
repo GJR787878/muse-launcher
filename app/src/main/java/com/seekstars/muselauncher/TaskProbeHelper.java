@@ -6,7 +6,7 @@ package com.seekstars.muselauncher;
  */
 public final class TaskProbeHelper {
 
-    public static final String SCRIPT_VERSION = "1.3-launcher";
+    public static final String SCRIPT_VERSION = "1.4-launcher";
 
     private TaskProbeHelper() {
     }
@@ -29,7 +29,7 @@ public final class TaskProbeHelper {
         sb.append("(function () {\n");
         sb.append("  'use strict';\n");
         sb.append("\n");
-        sb.append("  var VERSION = '1.3-launcher';\n");
+        sb.append("  var VERSION = '1.4-launcher';\n");
         sb.append("  if (window.__museTaskProbe && window.__museTaskProbe.version === VERSION) {\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -43,6 +43,8 @@ public final class TaskProbeHelper {
         sb.append("  var QUIET_FALLBACK_MS = 12000;\n");
         sb.append("  var STREAM_STALE_MS = 30000;\n");
         sb.append("  var IDLE_APPROVAL_DEBOUNCE_MS = 600;\n");
+        sb.append("  var STOP_MISSING_COMPLETE_MS = 6000;\n");
+        sb.append("  var HEARTBEAT_MS = 30000;\n");
         sb.append("  var RE_STOP_BTN = /^(stop|stop generating|停止|停止生成|取消生成|abort)$/i;\n");
         sb.append("  var RE_SEND_BTN = /(send|submit|发送|提交|重试|重新生成|regenerate|retry|arrow-up|paper-plane)/i;\n");
         sb.append("  var RE_REVIEW_WORD = /^(允许|允许一次|仅允许一次|始终允许|总是允许|永远允许|始终允许此站点|总是允许此站点|审核|批准|allow|allow once|always allow|always allow this site|approve|review)$/i;\n");
@@ -62,6 +64,8 @@ public final class TaskProbeHelper {
         sb.append("  var lastStreamActivityAt = 0;\n");
         sb.append("  var lastDomChangedAt = 0;\n");
         sb.append("  var lastObservedUrl = '';\n");
+        sb.append("  var stopMissingSince = 0;\n");
+        sb.append("  var lastHeartbeatAt = 0;\n");
         sb.append("\n");
         sb.append("  function norm(s) {\n");
         sb.append("    return (s || '').replace(/\\s+/g, ' ').trim();\n");
@@ -78,7 +82,8 @@ public final class TaskProbeHelper {
         sb.append("      type: payload.type,\n");
         sb.append("      url: payload.url || (window.location ? window.location.href : ''),\n");
         sb.append("      title: payload.title || '',\n");
-        sb.append("      summary: payload.summary || ''\n");
+        sb.append("      summary: payload.summary || '',\n");
+        sb.append("      source: payload.source || ''\n");
         sb.append("    };\n");
         sb.append("    var raw = JSON.stringify(msg);\n");
         sb.append("    diagLog('probe-event type=' + msg.type + ' title=' + String(msg.title || '').slice(0, 48));\n");
@@ -248,7 +253,15 @@ public final class TaskProbeHelper {
         sb.append("    if (!el || !el.isConnected || !el.getClientRects) return false;\n");
         sb.append("    var r = el.getBoundingClientRect();\n");
         sb.append("    if (!r || r.width <= 0 || r.height <= 0) return false;\n");
+        sb.append("    var vw = window.innerWidth || 0, vh = window.innerHeight || 0;\n");
+        sb.append("    if (vw > 0 && (r.right <= 0 || r.left >= vw)) return false;\n");
+        sb.append("    if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) return false;\n");
         sb.append("    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;\n");
+        sb.append("    if (el.closest && el.closest('[aria-hidden=\"true\"], [inert]')) return false;\n");
+        sb.append("    try { var cs = window.getComputedStyle(el);\n");
+        sb.append("      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;\n");
+        sb.append("      if (parseFloat(cs.opacity || '1') <= 0.05) return false;\n");
+        sb.append("    } catch (e) {}\n");
         sb.append("    return true;\n");
         sb.append("  }\n");
         sb.append("\n");
@@ -276,7 +289,7 @@ public final class TaskProbeHelper {
         sb.append("        if (isVisibleControl(cardBtns[j])) return true;\n");
         sb.append("      }\n");
         sb.append("    }\n");
-        sb.append("    var scopes = document.querySelectorAll('[role=\"dialog\"], [role=\"alertdialog\"], [class*=\"modal\"], [class*=\"dialog\"], [class*=\"panel\"], [class*=\"approval\"], [class*=\"permission\"], [class*=\"banner\"]');\n");
+        sb.append("    var scopes = document.querySelectorAll('[role=\"dialog\"], [role=\"alertdialog\"], [class*=\"modal\"], [class*=\"dialog\"], [class*=\"approval\"], [class*=\"permission\"]');\n");
         sb.append("    for (var s = 0; s < scopes.length; s++) {\n");
         sb.append("      var btns = scopes[s].querySelectorAll('button, [role=\"button\"]');\n");
         sb.append("      for (var i = 0; i < btns.length; i++) {\n");
@@ -417,8 +430,11 @@ public final class TaskProbeHelper {
         sb.append("      emit({ type: 'progress', url: href, title: currentTitle, summary: '正在生成回复…' });\n");
         sb.append("    }\n");
         sb.append("\n");
+        sb.append("    if (now - lastHeartbeatAt >= HEARTBEAT_MS) { lastHeartbeatAt = now;\n");
+        sb.append("      emit({ type: 'progress', source: 'heartbeat', url: href || currentTaskUrl, title: currentTitle, summary: '正在生成回复…' }); }\n");
         sb.append("    var approvalVisible = hasVisibleApprovalPrompt();\n");
         sb.append("    if (approvalVisible) {\n");
+        sb.append("      stopMissingSince = 0;\n");
         sb.append("      if (!reviewReportedForTask) {\n");
         sb.append("        reviewReportedForTask = true;\n");
         sb.append("        emit({ type: 'review', url: href || currentTaskUrl, title: currentTitle, summary: '等待审核确认' });\n");
@@ -428,6 +444,7 @@ public final class TaskProbeHelper {
         sb.append("\n");
         sb.append("    var stopVisible = hasVisibleStopButton();\n");
         sb.append("    if (stopVisible || inFlightStreams > 0) {\n");
+        sb.append("      stopMissingSince = 0;\n");
         sb.append("      if (reviewReportedForTask) {\n");
         sb.append("        reviewReportedForTask = false;\n");
         sb.append("        emit({ type: 'progress', url: href || currentTaskUrl, title: currentTitle, summary: '正在生成回复…' });\n");
@@ -438,7 +455,9 @@ public final class TaskProbeHelper {
         sb.append("    var elapsed = now - taskStartedAt;\n");
         sb.append("    var domQuiet = now - lastDomChangedAt;\n");
         sb.append("    var netQuiet = now - lastStreamActivityAt;\n");
-        sb.append("    if (elapsed >= MIN_ACTIVE_MS && ((domQuiet >= QUIET_COMPLETE_MS && netQuiet >= 2500) || domQuiet >= QUIET_FALLBACK_MS)) {\n");
+        sb.append("    if (!stopMissingSince) stopMissingSince = now;\n");
+        sb.append("    var stopMissingMs = now - stopMissingSince;\n");
+        sb.append("    if (elapsed >= MIN_ACTIVE_MS && (stopMissingMs >= STOP_MISSING_COMPLETE_MS || (domQuiet >= QUIET_COMPLETE_MS && netQuiet >= 2500) || domQuiet >= QUIET_FALLBACK_MS)) {\n");
         sb.append("      var doneUrl = href || currentTaskUrl;\n");
         sb.append("      var doneTitle = currentTitle;\n");
         sb.append("      taskActive = false;\n");
