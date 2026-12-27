@@ -50,6 +50,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -118,12 +119,15 @@ public final class GeckoEngine {
     private final Host host;
     private final GeckoView view;
     private final FrameLayout container;
-    // gecko21: 隐藏 GeckoView 轮换抓帧已回退（抢 session display 所有权
-    // 致窗口跳变/点哪个都是最后挂的账号）。后台只 captureTab，失败静态帧。
+    // gecko22: 隐藏 GeckoView 轮换抓帧永久禁用（抢 session display 所有权
+    // 致窗口跳变/点哪个都是最后挂的账号）。后台只 captureTab；失败由
+    // content 生成明确标注的 DOM 预览，再失败才静态帧+角标。
+    // onOk 第二参 source=capturePixels|captureTab|dom-fallback，供 UI 角标。
     private static final class PendingCapture {
-        final long accountId; final Consumer<Bitmap> onOk;
+        final long accountId; final BiConsumer<Bitmap, String> onOk;
         final Consumer<String> onFail; boolean done;
-        PendingCapture(long a, Consumer<Bitmap> ok, Consumer<String> fail) {
+        PendingCapture(long a, BiConsumer<Bitmap, String> ok,
+                       Consumer<String> fail) {
             accountId = a; onOk = ok; onFail = fail;
         }
     }
@@ -1015,36 +1019,51 @@ public final class GeckoEngine {
                 PendingCapture pc = pendingCaptures.remove(capId);
                 boolean ok = msg.optBoolean("ok");
                 String err = msg.optString("error", "");
-                DiagLog.log("[realtime]", "captureTab result acct=" + accountId
-                        + " id=" + capId + " ok=" + ok
+                String source = msg.optString("source", ok ? "captureTab" : "static");
+                if (!"captureTab".equals(source) && !"dom-fallback".equals(source)) {
+                    source = ok ? "captureTab" : "static";
+                }
+                DiagLog.log("[realtime]", "capture result acct=" + accountId
+                        + " id=" + capId + " ok=" + ok + " source=" + source
                         + " tab=" + msg.optInt("tabId", -1)
-                        + (ok ? "" : " error=" + DiagLog.sanitize(err)));
+                        + " attempts=" + msg.optInt("attempts", 0)
+                        + " current=" + currentAccountId
+                        + " focus=" + view.hasFocus()
+                        + (err.isEmpty() ? "" : " error=" + DiagLog.sanitize(err)));
                 if (pc != null && !pc.done) {
                     pc.done = true;
                     Bitmap bmp = null;
-                    if (ok) {
+                    if (accountId != pc.accountId) {
+                        err = "sender-account-mismatch sender=" + accountId
+                                + " expected=" + pc.accountId;
+                        ok = false;
+                    } else if (ok) {
                         try {
-                            String dataUrl = msg.optString("dataUrl", "");
-                            int comma = dataUrl.indexOf(',');
-                            if (comma > 0) {
-                                byte[] bytes = Base64.decode(
-                                        dataUrl.substring(comma + 1), Base64.DEFAULT);
-                                bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                            }
+                            bmp = decodeCaptureDataUrl(msg.optString("dataUrl", ""));
+                            if (bmp == null) err = "decode-empty-or-invalid-dataUrl";
                         } catch (Exception e) {
                             err = "decode-" + e.getClass().getSimpleName();
                         }
                     }
-                    if (bmp != null && bmp.getWidth() > 0) {
+                    if (bmp != null && bmp.getWidth() > 0 && bmp.getHeight() > 0) {
                         Bitmap fb = bmp;
-                        mainHandler.post(() -> pc.onOk.accept(fb));
+                        String fbSource = source;
+                        DiagLog.log("[realtime]", "capture decoded acct=" + pc.accountId
+                                + " source=" + fbSource + " size=" + fb.getWidth()
+                                + "x" + fb.getHeight() + " current=" + currentAccountId
+                                + " sessionMounted=no focusChanged=no");
+                        mainHandler.post(() -> pc.onOk.accept(fb, fbSource));
                     } else {
-                        String reason = err.isEmpty() ? "captureTab-empty" : err;
+                        String reason = err.isEmpty() ? "capture-empty" : err;
                         DiagLog.log("[realtime]", "capture acct=" + pc.accountId
                                 + " fail reason=" + DiagLog.sanitize(reason)
-                                + " fallback=static current=" + currentAccountId);
+                                + " fallback=static current=" + currentAccountId
+                                + " sessionMounted=no focusChanged=no");
                         mainHandler.post(() -> pc.onFail.accept(reason + "-static"));
                     }
+                } else {
+                    DiagLog.log("[realtime]", "capture late-result-discard acct=" + accountId
+                            + " id=" + capId + " source=" + source);
                 }
                 break;
             }
@@ -1559,12 +1578,36 @@ public final class GeckoEngine {
         return view;
     }
 
+    /** dataUrl 解码：只收 jpeg/png base64，限长并按 bounds 降采样，
+     *  避免异常大图在消息线程 OOM。captureTab 与 DOM 预览共用。 */
+    private static Bitmap decodeCaptureDataUrl(String dataUrl) {
+        if (dataUrl == null || dataUrl.length() > 10_000_000) return null;
+        int comma = dataUrl.indexOf(',');
+        if (comma <= 0) return null;
+        String header = dataUrl.substring(0, comma).toLowerCase(java.util.Locale.ROOT);
+        if (!header.startsWith("data:image/jpeg;base64")
+                && !header.startsWith("data:image/jpg;base64")
+                && !header.startsWith("data:image/png;base64")) return null;
+        byte[] bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
+        if (bytes.length == 0 || bytes.length > 8_000_000) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        int sample = 1;
+        while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600) {
+            sample *= 2;
+        }
+        opts.inSampleSize = sample;
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+    }
+
     /**
      * 抓当前可见 session 一帧作账号小窗预览。官方 API GeckoView.capturePixels()
-     * （GeckoResult<Bitmap>，session 未就绪时异常完成）。只能抓当前显示的
-     * session，后台账号靠切走前抓帧缓存。不 loadUri/不 setActive，不引起重载休眠。
+     * 只能抓当前显示 session；不 loadUri/不 setActive/不改 focus。
      */
-    public void captureCurrentPreview(@NonNull Consumer<Bitmap> onOk,
+    public void captureCurrentPreview(@NonNull BiConsumer<Bitmap, String> onOk,
                                       @NonNull Consumer<String> onFail) {
         long acct = currentAccountId;
         if (acct < 0 || sessions.get(acct) == null) {
@@ -1580,9 +1623,11 @@ public final class GeckoEngine {
                             onFail.accept("empty-bitmap");
                             return;
                         }
-                        DiagLog.log("[preview]", "capture ok acct=" + acct
-                                + " size=" + bmp.getWidth() + "x" + bmp.getHeight());
-                        onOk.accept(bmp);
+                        DiagLog.log("[realtime]", "capture ok acct=" + acct
+                                + " source=capturePixels size=" + bmp.getWidth()
+                                + "x" + bmp.getHeight() + " current=" + currentAccountId
+                                + " sessionMounted=no focusChanged=no");
+                        onOk.accept(bmp, "capturePixels");
                     },
                     err -> {
                         String reason = err != null ? err.getClass().getSimpleName() : "null";
@@ -1597,14 +1642,15 @@ public final class GeckoEngine {
     }
 
     /**
-     * gecko20: 抓任意已开账号一帧（全账号实时小窗）。
-     * 当前账号走主 GeckoView.capturePixels；后台账号先经扩展
+     * gecko22: 抓任意已开账号一帧（全账号实时小窗）。
+     * 当前账号走主 GeckoView.capturePixels；后台账号只经扩展
      * tabs.captureTab（content 请求 background 抓 sender.tab），
-     * 失败再用隐藏 GeckoView 轮换挂 session 抓帧兜底。
-     * 不 loadUri、不改 currentAccountId、不抢显示。
+     * captureTab 全失败由 content 生成 DOM 预览卡，再失败静态帧。
+     * 本路径绝不 setSession/releaseSession 后台 session，绝不改
+     * currentAccountId/focus，绝不隐藏 view 轮换。
      */
     public void captureAccountPreview(long accountId,
-                                      @NonNull Consumer<Bitmap> onOk,
+                                      @NonNull BiConsumer<Bitmap, String> onOk,
                                       @NonNull Consumer<String> onFail) {
         if (accountId == currentAccountId) {
             captureCurrentPreview(onOk, onFail);
@@ -1613,41 +1659,49 @@ public final class GeckoEngine {
         GeckoSession s = sessions.get(accountId);
         if (s == null) {
             DiagLog.log("[realtime]", "capture acct=" + accountId
-                    + " fail reason=no-session");
-            onFail.accept("no-session");
+                    + " fail reason=no-session current=" + currentAccountId
+                    + " sessionMounted=no focusChanged=no");
+            onFail.accept("no-session-static");
             return;
         }
         WebExtension.Port port = contentPorts.get(s);
         if (port == null) {
             DiagLog.log("[realtime]", "capture acct=" + accountId
                     + " captureTab skipped reason=no-content-port fallback=static"
-                    + " current=" + currentAccountId);
+                    + " current=" + currentAccountId
+                    + " sessionMounted=no focusChanged=no");
             onFail.accept("no-content-port-static");
             return;
         }
         long id = evalSeq.getAndIncrement();
         PendingCapture pc = new PendingCapture(accountId, onOk, onFail);
         pendingCaptures.put(id, pc);
+        // background 三级重试上限约 2.8s，content DOM 降级再留余量；
+        // 旧 900ms 会在重试/DOM 完成前先判静态帧。
         mainHandler.postDelayed(() -> {
             PendingCapture p = pendingCaptures.remove(id);
             if (p != null && !p.done) {
                 p.done = true;
-                DiagLog.log("[realtime]", "captureTab timeout acct=" + accountId
-                        + " id=" + id + " fallback=static current=" + currentAccountId);
-                onFail.accept("captureTab-timeout-static");
+                DiagLog.log("[realtime]", "capture timeout acct=" + accountId
+                        + " id=" + id + " timeoutMs=4200 fallback=static current="
+                        + currentAccountId + " sessionMounted=no focusChanged=no");
+                onFail.accept("capture-timeout-static");
             }
-        }, 900L);
+        }, 4200L);
         try {
             JSONObject msg = new JSONObject();
             msg.put("type", "capture-preview");
             msg.put("id", id);
             msg.put("accountId", accountId);
             port.postMessage(msg);
-            DiagLog.log("[realtime]", "captureTab req acct=" + accountId + " id=" + id);
+            DiagLog.log("[realtime]", "captureTab req acct=" + accountId + " id=" + id
+                    + " current=" + currentAccountId + " focus=" + view.hasFocus()
+                    + " sessionMounted=no");
         } catch (Exception e) {
             pendingCaptures.remove(id);
             DiagLog.log("[realtime]", "captureTab dispatch FAILED acct=" + accountId
-                    + " " + e.getClass().getSimpleName() + " fallback=static");
+                    + " " + e.getClass().getSimpleName() + " fallback=static"
+                    + " current=" + currentAccountId + " sessionMounted=no");
             onFail.accept("dispatch-static-" + e.getClass().getSimpleName());
         }
     }
