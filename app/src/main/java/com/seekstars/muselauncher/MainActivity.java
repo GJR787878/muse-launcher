@@ -292,6 +292,7 @@ public class MainActivity extends AppCompatActivity {
     private Runnable pendingRefreshNotifyCard;
     private boolean showingTaskTab;
     private boolean taskListDirty = true;
+    private final Runnable taskBoardExpiryRefresh = () -> renderTaskBoard();
     private View railTaskWrap;
     private ImageButton btnRailTasks;
     private TextView railTaskBadge;
@@ -4870,14 +4871,20 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
                 DiagLog.log("[taskboard]", "stage=store acct=" + accountId + " type=" + ev.type
+                        + " source=" + DiagLog.sanitize(ev.source)
                         + " title=" + DiagLog.sanitize(ev.title));
-                boolean changed = taskBoard.reportEvent(
+                String dropReason = taskBoard.reportEventDetailed(
                         accountId,
                         ev.type,
                         ev.url,
                         ev.title,
                         ev.summary,
                         System.currentTimeMillis());
+                boolean changed = dropReason == null;
+                DiagLog.log("[taskboard]", "stage=filter acct=" + accountId + " type=" + ev.type
+                        + " source=" + DiagLog.sanitize(ev.source)
+                        + " decision=" + (changed ? "accept" : "drop")
+                        + " reason=" + (changed ? "-" : dropReason));
                 TaskBoardStore.Snapshot snap = taskBoard.snapshot();
                 DiagLog.log("[taskboard]", "stage=store-done acct=" + accountId
                         + " changed=" + changed + " total=" + snap.totalCount()
@@ -6614,7 +6621,18 @@ public class MainActivity extends AppCompatActivity {
             taskListDirty = false;
             return;
         }
+        int pruned = taskBoard.pruneExpired(System.currentTimeMillis());
+        if (pruned > 0) {
+            DiagLog.log("[taskboard]", "stage=filter prune-expired count=" + pruned
+                    + " completedTtlMs=" + TaskBoardStore.COMPLETED_TTL_MS
+                    + " activeStaleMs=" + TaskBoardStore.ACTIVE_STALE_MS);
+        }
         TaskBoardStore.Snapshot snap = taskBoard.snapshot();
+        // gecko11: 有条目时 30s 自刷新，到期完成/失联活跃自动消失，不等下个事件。
+        mainHandler.removeCallbacks(taskBoardExpiryRefresh);
+        if (snap.totalCount() > 0) {
+            mainHandler.postDelayed(taskBoardExpiryRefresh, 30_000L);
+        }
         if (railTaskBadge != null) {
             if (snap.totalCount() == 0) {
                 railTaskBadge.setVisibility(View.GONE);
@@ -6640,7 +6658,7 @@ public class MainActivity extends AppCompatActivity {
         boolean listVisible = forceList
                 || (taskBoardEnabled && showingTaskTab
                 && drawerLayout != null && drawerLayout.isDrawerOpen(drawerContent));
-        DiagLog.log("[taskboard]", "stage=render total=" + snap.totalCount()
+        DiagLog.log("[taskboard]", "stage=render shown=" + snap.totalCount() + " total=" + snap.totalCount()
                 + " running=" + snap.runningCount + " review=" + snap.needsReviewCount
                 + " completed=" + snap.completedCount + " listVisible=" + listVisible
                 + " forceList=" + forceList);
