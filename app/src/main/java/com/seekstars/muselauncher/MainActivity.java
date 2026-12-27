@@ -11686,12 +11686,22 @@ public class MainActivity extends AppCompatActivity {
     private void handleStandaloneQuotaResult(long accountId, String rawJson) {
         if (isFinishing() || isDestroyed() || store == null) return;
         AccountProfileSyncHelper.QuotaSnapshot snap = AccountProfileSyncHelper.parseStandaloneQuotaJson(rawJson);
-        if (snap == null) return;
+        if (snap == null) {
+            DiagLog.log("[quota]", "stage=parse acct=" + accountId
+                    + " mode=standalone FAILED len=" + (rawJson != null ? rawJson.length() : 0));
+            return;
+        }
         if (!snap.discoveredActionId.isEmpty()) {
             store.setSubscriptionActionId(snap.discoveredActionId);
         }
-        if (applyQuotaToAccount(accountId, snap.weeklyPercentUsed, snap.weeklyResetAtMs,
-                snap.topupBalance, snap.topupLabel)) {
+        boolean changed = applyQuotaToAccount(accountId, snap.weeklyPercentUsed,
+                snap.weeklyResetAtMs, snap.topupBalance, snap.topupLabel);
+        Account acct = store.findById(accountId);
+        // 额度条仅 a.logged 时渲染：logged=false 时数据到了也不显示，日志标注区分
+        DiagLog.log("[quota]", "stage=render acct=" + accountId + " mode=standalone"
+                + " pct=" + snap.weeklyPercentUsed + " topup=" + snap.topupBalance
+                + " changed=" + changed + " logged=" + (acct != null && acct.logged));
+        if (changed) {
             renderAccounts();
             refreshMergedPoolBar();
         }
@@ -12719,11 +12729,21 @@ public class MainActivity extends AppCompatActivity {
             }
         } else if ("QUOTA_STATUS".equals(ev.type)) {
             long now = System.currentTimeMillis();
+            if (ev.actionId != null && !ev.actionId.isEmpty() && store != null) {
+                store.setSubscriptionActionId(ev.actionId);
+            }
             mergedPools.updateMemberQuota(pool.id, accountId,
                     ev.weeklyPercentUsed, ev.weeklyQuotaStatus, ev.weeklyResetAtMs,
                     ev.topupBalance, ev.topupTotal, ev.usageLabel, ev.topupLabel, now);
-            applyQuotaToAccount(accountId, ev.weeklyPercentUsed, ev.weeklyResetAtMs,
-                    ev.topupBalance, ev.topupLabel);
+            boolean quotaChanged = applyQuotaToAccount(accountId, ev.weeklyPercentUsed,
+                    ev.weeklyResetAtMs, ev.topupBalance, ev.topupLabel);
+            Account quotaAcct = store != null ? store.findById(accountId) : null;
+            DiagLog.log("[quota]", "stage=render acct=" + accountId + " mode=pool"
+                    + " pct=" + ev.weeklyPercentUsed + " topup=" + ev.topupBalance
+                    + " qs=" + (ev.weeklyQuotaStatus != null && !ev.weeklyQuotaStatus.isEmpty()
+                            ? ev.weeklyQuotaStatus : "-")
+                    + " changed=" + quotaChanged
+                    + " logged=" + (quotaAcct != null && quotaAcct.logged));
             MergedPoolStore.MergedAccountPool fresh = mergedPools.getPool(pool.id);
             if (fresh == null) return;
             renderAccounts();
