@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Muse Launcher</string>
+    <string name="app_name">Muse Launcher Diag</string>
     <string name="drawer_title">Muse Accounts</string>
     <string name="accounts_count_fmt">%d accounts · Isolated</string>
     <string name="add_account">Add Muse Account</string>
@@ -92,6 +92,13 @@
     <string name="cd_add">New account environment</string>
     <string name="cd_fullscreen">Show current account fullscreen</string>
     <string name="cd_theme_to_light">Switch to light mode</string>
+    <string name="cd_diag_export">Export diagnostic log</string>
+    <string name="toast_diag_collecting">Collecting diagnostic log…</string>
+    <string name="toast_diag_need_permission">Grant all-files access to export to the 11 folder</string>
+    <string name="toast_diag_pick_dir">Pick a folder to save the diagnostic log</string>
+    <string name="toast_diag_saved">Diagnostic log saved: %1$s</string>
+    <string name="toast_diag_saved_saf">Diagnostic log saved</string>
+    <string name="toast_diag_failed">Diagnostic log export failed</string>
     <string name="cd_theme_to_dark">Switch to dark mode</string>
     <string name="toast_theme_light">Switched to light mode</string>
     <string name="toast_theme_dark">Switched to dark mode</string>
