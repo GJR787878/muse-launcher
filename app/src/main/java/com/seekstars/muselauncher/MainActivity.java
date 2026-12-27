@@ -1384,9 +1384,15 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** 基于当前日夜模式缓存显式配置上下文，避免每次 renderAccounts 重复分配 Context/Resources */
+    private Boolean cachedThemedDark;
+
     private Context themedContext() {
-        if (cachedThemedContext == null) {
+        // gecko18: 缓存按 darkTheme 值校验，任何路径漏失效都不会
+        // 拿旧主题上下文解析颜色（半白半黑防线）。
+        if (cachedThemedContext == null || cachedThemedDark == null
+                || cachedThemedDark != darkTheme) {
             cachedThemedContext = createConfigurationContext(nightModeConfiguration());
+            cachedThemedDark = darkTheme;
         }
         return cachedThemedContext;
     }
@@ -1539,7 +1545,14 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void setDarkTheme(boolean dark, boolean showToast) {
-        if (darkTheme == dark) return;
+        DiagLog.log("[theme]", "set source=user dark=" + dark + " prev=" + darkTheme);
+        if (darkTheme == dark) {
+            // 同值也强制全量重刷+页面同步，修复已出现的半同步状态
+            cachedThemedContext = null;
+            applyThemeToNativeUi();
+            syncThemeToAllWebViews();
+            return;
+        }
         darkTheme = dark;
         cachedThemedContext = null;
         store.setDarkTheme(dark);
@@ -2645,7 +2658,13 @@ public class MainActivity extends AppCompatActivity {
         renderTaskBoard();
         renderSharedSpace(false);
         refreshUpdateCardUi();
-
+        DiagLog.log("[theme]", "apply source=store dark=" + darkTheme
+                + " systemNight=" + ((getResources().getConfiguration().uiMode
+                        & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES)
+                + " rail=" + String.format("#%06X", railBg & 0xFFFFFF)
+                + " chat=" + String.format("#%06X", chatBg & 0xFFFFFF)
+                + " card=" + String.format("#%06X", ContextCompat.getColor(tc, R.color.card_bg) & 0xFFFFFF)
+                + " surfaces=rail,drawer,main,cards,icons,placeholder");
         renderAccounts();
     }
 
@@ -2666,8 +2685,8 @@ public class MainActivity extends AppCompatActivity {
 
     private void syncThemeCookie(long accountId) {
         if (USE_GECKO && geckoEngine != null) {
-            geckoEngine.eval(accountId,
-                    ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
+            // gecko18: cookies API 写 theme cookie + DOM 同步（原版双写等价）
+            geckoEngine.setThemeCookie(accountId, darkTheme);
             return;
         }
         try {
@@ -3082,7 +3101,7 @@ public class MainActivity extends AppCompatActivity {
         }
         if (handle == null) return;
         if (MuseUrlHelper.isMusePage(url)) {
-            handle.evaluateJavascript(ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
+            syncThemeCookie(accountId);
             if (isNetworkPoolAutoApproveRequired(accountId)) {
                 handle.evaluateJavascript(AutoApproveHelper.buildStartScript(true), null);
             } else if (autoApproveLevel > AutoApproveHelper.LEVEL_OFF) {
@@ -6493,7 +6512,7 @@ public class MainActivity extends AppCompatActivity {
         syncWebViewPoolBridge(target, a.id);
         target.evaluateJavascript(MergedPoolBridgeHelper.buildSetPausedScript(false), null);
         if (existedBefore) {
-            target.evaluateJavascript(ThemeCookieHelper.buildDomThemeSyncScript(darkTheme), null);
+            syncThemeCookie(a.id);
             DiagLog.log("[theme-gecko]", "acct=" + a.id + " dark=" + darkTheme + " phase=switch");
             dispatchOnlineRecovery(target);
             if (mergedPools != null && mergedPools.findPoolForAccount(a.id) != null) {
