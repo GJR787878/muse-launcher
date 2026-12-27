@@ -128,6 +128,43 @@ public class ProxyHelper {
     }
 
     /**
+     * GeckoView 版代理应用：启动本地中继并切上游，返回中继端口（0=直连）。
+     * Gecko 侧由扩展 proxy.onRequest 指向 127.0.0.1:port（见 diag-ext/background.js），
+     * 账号切换只切中继上游，不重启 runtime。
+     */
+    public static int applyForGecko(long accountId, String proxy, boolean force) {
+        String trimmed = proxy == null ? "" : proxy.trim();
+        String target = trimmed.isEmpty() ? "" : normalize(trimmed);
+        try {
+            if (target.isEmpty()) {
+                RELAY.setUpstream("", force);
+                lastApplied = "";
+                lastAppliedAccountId = accountId;
+                Log.i("MuseProxy", "gecko apply id=" + accountId + " proxy=(direct)");
+                return 0;
+            }
+            boolean ready = RELAY.start() && RELAY.setUpstream(target, force);
+            lastApplied = target;
+            lastAppliedAccountId = accountId;
+            String url = ready ? RELAY.getLocalProxyUrl() : null;
+            int port = 0;
+            if (url != null) {
+                int colon = url.lastIndexOf(':');
+                if (colon > 0) {
+                    try { port = Integer.parseInt(url.substring(colon + 1).replace("/", "")); }
+                    catch (NumberFormatException ignored) { port = 0; }
+                }
+            }
+            Log.i("MuseProxy", "gecko apply id=" + accountId + " proxy=" + sanitizeForLog(target)
+                    + " relayPort=" + port);
+            return port;
+        } catch (Exception e) {
+            Log.w("MuseProxy", "gecko apply failed id=" + accountId, e);
+            return 0;
+        }
+    }
+
+    /**
      * 立即断开本地转发代理的全部活跃 Socket（用于 5G/Wi-Fi/VPN 切换或手动强制重连），
      * 打破半开/僵死的 TCP/HTTP2/WebSocket 管道。
      */
