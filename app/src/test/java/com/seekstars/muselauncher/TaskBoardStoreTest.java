@@ -119,7 +119,7 @@ public class TaskBoardStoreTest {
     }
 
     @Test
-    public void accountsStore_taskBoardToggle_defaultsFalseAndPersists() {
+    public void accountsStore_taskBoardToggle_defaultsTrueAndPersists() {
         Map<String, Object> backing = new HashMap<>();
         KeyValueStore kv = new KeyValueStore() {
             @Override public String getString(String k, String d) { Object v = backing.get(k); return v instanceof String ? (String) v : d; }
@@ -132,6 +132,8 @@ public class TaskBoardStoreTest {
         };
 
         AccountsStore s1 = new AccountsStore(kv);
+        assertTrue(s1.isTaskBoardEnabled());
+        s1.setTaskBoardEnabled(false);
         assertFalse(s1.isTaskBoardEnabled());
         s1.setTaskBoardEnabled(true);
         assertTrue(s1.isTaskBoardEnabled());
