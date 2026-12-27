@@ -157,10 +157,11 @@ public class ProxyHelper {
             }
             Log.i("MuseProxy", "gecko apply id=" + accountId + " proxy=" + sanitizeForLog(target)
                     + " relayPort=" + port);
-            return port;
+            // -1=配置了代理但中继未就绪（fail-closed，绝不直连泄漏）
+            return port > 0 ? port : -1;
         } catch (Exception e) {
             Log.w("MuseProxy", "gecko apply failed id=" + accountId, e);
-            return 0;
+            return -1;
         }
     }
 
