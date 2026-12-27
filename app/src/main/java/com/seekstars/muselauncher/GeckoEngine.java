@@ -48,6 +48,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * GeckoView 引擎层（全功能适配）。
@@ -125,6 +127,13 @@ public final class GeckoEngine {
     private long currentAccountId = -1L;
     private int maxAliveSessions;
     private int autoApproveLevel = -1;
+    /** 池桥 seed 脚本下发的 fetchSubscription Next-Action 缓存（按账号），
+     *  quota-control 下发时带给隔离世界探针，避免每轮重新发现。 */
+    private final Map<Long, String> quotaCachedActionIds = new ConcurrentHashMap<>();
+    private static final Pattern QUOTA_CACHED_ACT_RE =
+            Pattern.compile("CACHED_SUB_ACT='([0-9a-fA-F]{32,64})'");
+    private static final Pattern QUOTA_SEED_ACT_RE =
+            Pattern.compile("__museSubActionId='([0-9a-fA-F]{32,64})'");
     private boolean canGoBack;
     private boolean canGoForward;
 
@@ -432,6 +441,35 @@ public final class GeckoEngine {
             autoApproveControl(accountId, "stop", false, callback);
             return;
         }
+        // 额度探针同样不再走页面 eval：standalone 脚本依赖页面变量
+        // __next_f 与 wrap 页面 fetch，CSP 拦注入或 eval 降级隔离世界时
+        // 两者皆不可见，额度静默消失。拦截后改下发 quota-control，
+        // 由 quota.js 在隔离世界主动 POST 探测（wrappedJSObject 读
+        // __next_f），原 evaluateJavascript 调用点零改动。
+        if (script.contains("__museStandaloneQuotaHooked")) {
+            Matcher m = QUOTA_CACHED_ACT_RE.matcher(script);
+            String cached = m.find() ? m.group(1) : "";
+            if (!cached.isEmpty()) quotaCachedActionIds.put(accountId, cached);
+            quotaControl(accountId, "standalone", cached, true, callback);
+            return;
+        }
+        if (script.contains("__musePoolBridge.probeQuota")) {
+            quotaControl(accountId, "pool",
+                    quotaCachedActionIds.getOrDefault(accountId, ""),
+                    script.contains("probeQuota(true)"), callback);
+            return;
+        }
+        if (script.contains("__museSubActionId='")) {
+            // 池桥 seed：只缓存 Next-Action ID 供 quota-control 使用
+            Matcher m = QUOTA_SEED_ACT_RE.matcher(script);
+            if (m.find()) {
+                quotaCachedActionIds.put(accountId, m.group(1));
+                DiagLog.log("[quota]", "stage=req seed-cached acct=" + accountId
+                        + " act=" + m.group(1).substring(0, 6));
+            }
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
         evalRetry(accountId, script, callback, 0);
     }
 
@@ -471,6 +509,49 @@ public final class GeckoEngine {
         }
         mainHandler.postDelayed(
                 () -> autoApproveControlRetry(accountId, action, bg, callback, attempt + 1), 1200L);
+    }
+
+    private void quotaControl(long accountId, @NonNull String mode,
+                              @NonNull String cachedActionId, boolean force,
+                              @Nullable ValueCallback<String> callback) {
+        quotaControlRetry(accountId, mode, cachedActionId, force, callback, 0);
+    }
+
+    private void quotaControlRetry(long accountId, @NonNull String mode,
+                                   @NonNull String cachedActionId, boolean force,
+                                   @Nullable ValueCallback<String> callback, int attempt) {
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port != null) {
+            try {
+                JSONObject msg = new JSONObject();
+                msg.put("type", "quota-control");
+                msg.put("mode", mode);
+                msg.put("cachedActionId", cachedActionId);
+                msg.put("accountId", accountId);
+                msg.put("force", force);
+                msg.put("source", "native-eval-intercept");
+                port.postMessage(msg);
+                DiagLog.log("[quota]", "stage=req control-dispatched acct=" + accountId
+                        + " mode=" + mode + " force=" + force
+                        + " cachedAct=" + (cachedActionId.length() >= 6
+                                ? cachedActionId.substring(0, 6) : "none")
+                        + " attempt=" + attempt);
+            } catch (Exception e) {
+                DiagLog.log("[quota]", "stage=req control-dispatch FAILED acct=" + accountId
+                        + " mode=" + mode + " " + e.getClass().getSimpleName());
+            }
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        if (attempt >= 5) {
+            DiagLog.log("[quota]", "stage=req control-dropped (no top port) acct=" + accountId
+                    + " mode=" + mode + " hasSession=" + (s != null));
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        mainHandler.postDelayed(() -> quotaControlRetry(
+                accountId, mode, cachedActionId, force, callback, attempt + 1), 1200L);
     }
 
     private void evalRetry(long accountId, @NonNull String script,
@@ -747,6 +828,7 @@ public final class GeckoEngine {
                 DiagLog.log("[chain]", "content-hello acct=" + accountId + " top=" + top
                         + " hookInstalled=" + msg.optBoolean("hookInstalled")
                         + " autoapproveModule=" + msg.optBoolean("autoapproveModule")
+                        + " quotaModule=" + msg.optBoolean("quotaModule")
                         + " readyState=" + msg.optString("readyState")
                         + " registered=" + (top && sender != null && port != null)
                         + " url=" + DiagLog.safeUrl(msg.optString("url")));
@@ -758,6 +840,7 @@ public final class GeckoEngine {
                 if (text.length() > 700) text = text.substring(0, 700);
                 String tag = "autoapprove".equals(kind) ? "[autoapprove]"
                         : "briefing".equals(kind) ? "[briefing]"
+                        : "quota".equals(kind) ? "[quota]"
                         : "chain".equals(kind) ? "[chain]" : "[gecko-js]";
                 DiagLog.log(tag, "acct=" + accountId + " " + text);
                 break;
@@ -820,6 +903,10 @@ public final class GeckoEngine {
                         + " action=" + msg.optString("action")
                         + " level=L" + msg.optInt("level", -1)
                         + " running=" + msg.optBoolean("running"));
+                break;
+            case "quota-ack":
+                DiagLog.log("[quota]", "stage=req ack acct=" + accountId
+                        + " mode=" + msg.optString("mode"));
                 break;
             case "proxy-ack":
                 DiagLog.log("[gecko]", "proxy ack enabled=" + msg.optBoolean("enabled")
