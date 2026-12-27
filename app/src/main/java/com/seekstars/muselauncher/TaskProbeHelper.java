@@ -453,7 +453,7 @@ public final class TaskProbeHelper {
         sb.append("    if (running) return;\n");
         sb.append("    running = true;\n");
         sb.append("    diagLog('probe start version=' + VERSION + ' url=' + location.pathname);\n");
-        sb.append("    wrapNetworkOnce();\n");
+        sb.append("    try { wrapNetworkOnce(); } catch (e) {}\n");
         sb.append("    document.addEventListener('keydown', onKeyDown, true);\n");
         sb.append("    document.addEventListener('click', onClick, true);\n");
         sb.append("    lastObservedUrl = window.location ? window.location.href : '';\n");
