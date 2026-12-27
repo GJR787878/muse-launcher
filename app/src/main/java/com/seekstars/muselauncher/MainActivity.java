@@ -4704,21 +4704,40 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void onTaskEvent(String json) {
-            DiagLog.log("[briefing]", "acct=" + accountId + " event enabled=" + taskBoardEnabled
+            DiagLog.log("[taskboard]", "stage=bridge-recv acct=" + accountId
+                    + " enabled=" + taskBoardEnabled
                     + " len=" + (json != null ? json.length() : -1));
-            if (!taskBoardEnabled || json == null || json.length() > 16_384) return;
+            if (!taskBoardEnabled || json == null || json.length() > 16_384) {
+                DiagLog.log("[taskboard]", "stage=bridge-drop acct=" + accountId
+                        + " reason=" + (!taskBoardEnabled ? "disabled" : "bad-len"));
+                return;
+            }
             TaskBoardStore.ParsedTaskEvent ev = TaskBoardStore.parseEventJson(json);
-            if (ev == null) return;
+            if (ev == null) {
+                DiagLog.log("[taskboard]", "stage=bridge-drop acct=" + accountId
+                        + " reason=parse-null");
+                return;
+            }
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed() || !taskBoardEnabled) return;
-                if (store.findById(accountId) == null) return;
-                WebView wv = webViews.snapshot().get(accountId);
-                if (wv == null) return;
-                String currentUrl = wv.getUrl();
-                if (currentUrl != null && !currentUrl.isEmpty() && !MuseUrlHelper.isMusePage(currentUrl)) {
+                if (store.findById(accountId) == null) {
+                    DiagLog.log("[taskboard]", "stage=store-drop acct=" + accountId
+                            + " reason=no-account");
                     return;
                 }
-                DiagLog.log("[briefing]", "acct=" + accountId + " probe type=" + ev.type
+                WebView wv = webViews.snapshot().get(accountId);
+                if (wv == null) {
+                    DiagLog.log("[taskboard]", "stage=store-drop acct=" + accountId
+                            + " reason=no-webview");
+                    return;
+                }
+                String currentUrl = wv.getUrl();
+                if (currentUrl != null && !currentUrl.isEmpty() && !MuseUrlHelper.isMusePage(currentUrl)) {
+                    DiagLog.log("[taskboard]", "stage=store-drop acct=" + accountId
+                            + " reason=not-muse-page url=" + DiagLog.safeUrl(currentUrl));
+                    return;
+                }
+                DiagLog.log("[taskboard]", "stage=store acct=" + accountId + " type=" + ev.type
                         + " title=" + DiagLog.sanitize(ev.title));
                 boolean changed = taskBoard.reportEvent(
                         accountId,
@@ -4728,8 +4747,11 @@ public class MainActivity extends AppCompatActivity {
                         ev.summary,
                         System.currentTimeMillis());
                 TaskBoardStore.Snapshot snap = taskBoard.snapshot();
-                DiagLog.log("[briefing]", "acct=" + accountId + " summary changed=" + changed
-                        + " total=" + snap.totalCount() + " running=" + snap.runningCount);
+                DiagLog.log("[taskboard]", "stage=store-done acct=" + accountId
+                        + " changed=" + changed + " total=" + snap.totalCount()
+                        + " running=" + snap.runningCount
+                        + " review=" + snap.needsReviewCount
+                        + " completed=" + snap.completedCount);
                 if (!changed) return;
                 if ("completed".equals(ev.type) || "review".equals(ev.type)) {
                     maybeNotifyTaskEvent(accountId, ev);
@@ -6396,6 +6418,10 @@ public class MainActivity extends AppCompatActivity {
         boolean listVisible = forceList
                 || (taskBoardEnabled && showingTaskTab
                 && drawerLayout != null && drawerLayout.isDrawerOpen(drawerContent));
+        DiagLog.log("[taskboard]", "stage=render total=" + snap.totalCount()
+                + " running=" + snap.runningCount + " review=" + snap.needsReviewCount
+                + " completed=" + snap.completedCount + " listVisible=" + listVisible
+                + " forceList=" + forceList);
         if (!listVisible) {
             taskListDirty = true;
             return;
