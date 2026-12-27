@@ -2427,7 +2427,7 @@ public class MainActivity extends AppCompatActivity {
         s.setAllowContentAccess(true);
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW); // [fix] diag4 云控跨站资源
         // 支持 window.open / target="_blank"（空间与外链打开依赖）
         s.setSupportMultipleWindows(true);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
@@ -2445,6 +2445,15 @@ public class MainActivity extends AppCompatActivity {
             s.setUserAgentString(chromeUa);
         }
 
+        // [fix] diag4: 硬件加速 + 关键 settings 确认日志
+        wv.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        DiagLog.log("[fix]", "main-webview acct=" + a.id
+                + " layer_type=" + wv.getLayerType()
+                + " hardware_accelerated=" + wv.isHardwareAccelerated()
+                + " dom_storage=" + s.getDomStorageEnabled()
+                + " media_gesture=" + s.getMediaPlaybackRequiresUserGesture()
+                + " mixed_content=" + s.getMixedContentMode()
+                + " multiple_windows=" + s.getSupportMultipleWindows());
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
@@ -2817,6 +2826,9 @@ public class MainActivity extends AppCompatActivity {
             if (cm != null) {
                 cm.setAcceptCookie(true);
                 cm.setAcceptThirdPartyCookies(wv, true);
+                DiagLog.log("[fix]", "third-party-cookies main acct=" + a.id
+                        + " accept=" + cm.acceptCookie()
+                        + " third_party=" + cm.acceptThirdPartyCookies(wv));
             }
         } catch (Exception ignored) {
         }
@@ -2900,40 +2912,61 @@ public class MainActivity extends AppCompatActivity {
         if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
             return false;
         }
+        // [fix] diag4: 真子 WebView 弹窗桥——完整复制父 settings、挂到 webContainer 显示、
+        // 保留 window.opener 关系，不再只抓 URL 丢 opener；onCloseWindow 回收。
         final WebView child = new WebView(this);
+        child.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        child.setBackgroundColor(ContextCompat.getColor(themedContext(), R.color.chat_bg));
+        child.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        WebSettings ps = parentView.getSettings();
         WebSettings cs = child.getSettings();
-        cs.setJavaScriptEnabled(true);
+        cs.setJavaScriptEnabled(ps.getJavaScriptEnabled());
+        cs.setDomStorageEnabled(true);
+        cs.setDatabaseEnabled(ps.getDatabaseEnabled());
+        cs.setAllowFileAccess(ps.getAllowFileAccess());
+        cs.setAllowContentAccess(ps.getAllowContentAccess());
+        cs.setUseWideViewPort(ps.getUseWideViewPort());
+        cs.setLoadWithOverviewMode(ps.getLoadWithOverviewMode());
+        cs.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        cs.setSupportMultipleWindows(true);
+        cs.setJavaScriptCanOpenWindowsAutomatically(true);
+        cs.setMediaPlaybackRequiresUserGesture(false);
+        if (ps.getUserAgentString() != null) cs.setUserAgentString(ps.getUserAgentString());
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(cs, false);
+        }
         if (multiProfileSupported) {
             try {
                 WebViewCompat.setProfile(child, profileName(accountId));
             } catch (Exception e) {
+                DiagLog.log("[fix]", "popup profile FAILED acct=" + accountId
+                        + " err=" + e.getMessage());
                 child.destroy();
                 return false;
             }
         }
-        transientPopups.add(child);
-        final boolean[] routed = {false};
-        final Runnable cleanup = () -> destroyTransientPopup(child);
-        mainHandler.postDelayed(cleanup, POPUP_BRIDGE_TIMEOUT_MS);
-
-        final java.util.function.Consumer<Uri> routeTarget = uri -> {
-            if (routed[0] || uri == null) return;
-            String scheme = uri.getScheme();
-            String urlStr = uri.toString();
-            if ("about".equalsIgnoreCase(scheme) || urlStr.isEmpty()) return;
-            routed[0] = true;
-            mainHandler.removeCallbacks(cleanup);
-            child.stopLoading();
-            if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
-                parentView.loadUrl(urlStr);
-            } else if (!MuseUrlHelper.isWebViewInternalScheme(scheme)) {
-                try {
-                    startActivity(new Intent(Intent.ACTION_VIEW, uri));
-                } catch (Exception ignored) {
-                }
+        // [fix] diag4: 弹窗子 WebView 同样开启第三方 Cookie
+        try {
+            CookieManager cm = getCookieManagerForAccount(accountId);
+            if (cm != null) {
+                cm.setAcceptCookie(true);
+                cm.setAcceptThirdPartyCookies(child, true);
+                DiagLog.log("[fix]", "third-party-cookies popup acct=" + accountId
+                        + " third_party=" + cm.acceptThirdPartyCookies(child));
             }
-            mainHandler.post(cleanup);
-        };
+        } catch (Exception e) {
+            DiagLog.log("[fix]", "popup cookies FAILED acct=" + accountId
+                    + " err=" + e.getMessage());
+        }
+        DiagLog.log("[fix]", "popup-child-webview acct=" + accountId
+                + " layer_type=" + child.getLayerType()
+                + " dom_storage=" + cs.getDomStorageEnabled()
+                + " media_gesture=" + cs.getMediaPlaybackRequiresUserGesture()
+                + " mixed_content=" + cs.getMixedContentMode());
+        transientPopups.add(child);
+        if (webContainer != null) webContainer.addView(child);
+        child.requestFocus();
 
         child.setWebViewClient(new WebViewClient() {
             @Override
@@ -2949,19 +2982,118 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri u = request != null ? request.getUrl() : null;
-                if (u != null) {
-                    routeTarget.accept(u);
-                    return true;
+                if (u == null) return false;
+                String scheme = u.getScheme();
+                if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)
+                        || MuseUrlHelper.isWebViewInternalScheme(scheme)) {
+                    return false; // 子 WebView 内正常导航，保留 opener
                 }
-                return false;
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, u));
+                } catch (Exception ignored) {
+                }
+                return true;
             }
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
-                DiagLog.log("popup", "started url=" + DiagLog.safeUrl(url));
-                if (url != null && !url.isEmpty() && !"about:blank".equals(url)) {
-                    routeTarget.accept(Uri.parse(url));
+                DiagLog.log("popup", "started acct=" + accountId
+                        + " url=" + DiagLog.safeUrl(url));
+                try {
+                    view.evaluateJavascript(DiagLog.HOOK_SCRIPT, null);
+                } catch (Exception ignored) {
                 }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                DiagLog.log("popup", "finished acct=" + accountId
+                        + " url=" + DiagLog.safeUrl(url));
+                try {
+                    view.evaluateJavascript(DiagLog.HOOK_SCRIPT, null);
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                DiagLog.log("popup-error", "acct=" + accountId
+                        + " main_frame=" + (request != null && request.isForMainFrame())
+                        + " code=" + (error != null ? error.getErrorCode() : 0)
+                        + " url=" + DiagLog.safeUrl(request != null && request.getUrl() != null
+                                ? request.getUrl().toString() : ""));
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                DiagLog.log("popup", "render-gone acct=" + accountId
+                        + " crash=" + (detail != null && detail.didCrash()));
+                destroyTransientPopup(child);
+                return true;
+            }
+        });
+        child.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog,
+                                          boolean isUserGesture, Message msg) {
+                DiagLog.log("window", "create-from-popup acct=" + accountId
+                        + " dialog=" + isDialog + " user_gesture=" + isUserGesture);
+                return handleCreateWindow(view, accountId, msg);
+            }
+
+            @Override
+            public void onCloseWindow(WebView window) {
+                DiagLog.log("popup", "close-window acct=" + accountId
+                        + " url=" + DiagLog.safeUrl(window.getUrl()));
+                destroyTransientPopup(child);
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                DiagLog.log("permission", "popup acct=" + accountId + " origin="
+                        + DiagLog.safeUrl(request.getOrigin() != null
+                                ? request.getOrigin().toString() : "")
+                        + " resources=" + java.util.Arrays.toString(request.getResources()));
+                runOnUiThread(() -> handleWebPermissionRequest(request));
+            }
+
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                DiagLog.log("custom-view", "show popup acct=" + accountId);
+                enterCustomFullscreenVideo(view, callback);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                DiagLog.log("custom-view", "hide popup acct=" + accountId);
+                exitCustomFullscreenVideo();
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                return handleShowFileChooser(callback, params);
+            }
+
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
+                if (consoleMessage != null) {
+                    String cmsg = consoleMessage.message() == null
+                            ? "" : consoleMessage.message();
+                    if (cmsg.startsWith("__DIAG__ ")) {
+                        DiagLog.log("diag-js", "popup acct=" + accountId + " "
+                                + cmsg.substring("__DIAG__ ".length()));
+                    } else if (DiagLog.isNoiseConsole(cmsg)) {
+                        DiagLog.logNoiseSuppressed();
+                    } else {
+                        DiagLog.log("console", "popup acct=" + accountId + " "
+                                + consoleMessage.messageLevel() + " " + cmsg + " ("
+                                + DiagLog.safeUrl(consoleMessage.sourceId())
+                                + ":" + consoleMessage.lineNumber() + ")");
+                    }
+                }
+                return super.onConsoleMessage(consoleMessage);
             }
         });
 
@@ -2974,7 +3106,12 @@ public class MainActivity extends AppCompatActivity {
         if (popup == null) return;
         if (transientPopups.remove(popup)) {
             try {
+                if (webContainer != null) webContainer.removeView(popup);
                 popup.stopLoading();
+                popup.setWebChromeClient(null);
+                popup.setWebViewClient(new WebViewClient());
+                popup.loadUrl("about:blank");
+                popup.removeAllViews();
                 popup.destroy();
             } catch (Exception ignored) {
             }
@@ -5119,6 +5256,20 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleBackNavigation() {
+        // [fix] diag4: 弹窗子 WebView 优先处理返回（能后退则后退，否则关闭回收）
+        if (!transientPopups.isEmpty()) {
+            WebView popup = null;
+            for (WebView candidate : transientPopups) popup = candidate;
+            if (popup != null) {
+                if (popup.canGoBack()) {
+                    popup.goBack();
+                } else {
+                    DiagLog.log("popup", "back-close url=" + DiagLog.safeUrl(popup.getUrl()));
+                    destroyTransientPopup(popup);
+                }
+                return;
+            }
+        }
         boolean videoFs = customFullscreenView != null;
         boolean pluginVis = activePlugin != null && pluginOverlay != null
                 && pluginOverlay.getVisibility() == View.VISIBLE;
