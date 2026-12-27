@@ -158,6 +158,10 @@ public class AccountsStore {
             c.weeklyResetAtMs = a.weeklyResetAtMs;
             c.topupBalance = a.topupBalance;
             c.topupLabel = a.topupLabel != null ? a.topupLabel : "";
+            c.logged = a.logged;
+            c.loginEvidenceAtMs = a.loginEvidenceAtMs;
+            // 旧版漏拷 hibernated，save 后休眠组会被静默唤醒；一并补齐。
+            c.hibernated = a.hibernated;
             copies.add(c);
         }
         return AccountJsonCodec.toJson(copies);
