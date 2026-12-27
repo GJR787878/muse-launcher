@@ -6,7 +6,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.9-isolated';
+  var VERSION = '2.10-isolated';
   if (window.__museAutoApprove && window.__museAutoApprove.version === VERSION) {
     return;
   }
@@ -414,7 +414,7 @@
   }
 
   var CONTROL_SEL = 'button, [role="button"], [role="menuitem"], [role="option"], input[type="button"], input[type="submit"], [class*="btn"], [class*="button"], [aria-haspopup="menu"]';
-  var CONTAINER_SEL = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="popover"], [class*="modal"], [class*="dialog"], [class*="drawer"], [class*="panel"], [class*="popover"], [class*="popup"], [class*="menu"], [class*="approval"], [class*="permission"], [class*="banner"]';
+  var CONTAINER_SEL = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="popover"], [role="complementary"], aside, [class*="modal"], [class*="dialog"], [class*="drawer"], [class*="panel"], [class*="popover"], [class*="popup"], [class*="menu"], [class*="approval"], [class*="permission"], [class*="banner"], [class*="card"], [class*="sheet"], [class*="overlay"], [class*="toast"]';
 
   function scanLeafCandidates(container, out) {
     if (!container || !container.querySelectorAll) return;
@@ -440,9 +440,12 @@
     for (var c = 0; c < containers.length; c++) {
       scanLeafCandidates(containers[c], out);
     }
-    if (Date.now() < menuOpenUntil && root.body && root.body.children) {
+    if (root.body && root.body.children) {
+      // portal 根通常追加在 body 末尾（右侧面板/浮层），常态扫最后几个，
+      // 菜单打开时扩大范围。叶子只收 permanent/review 文本，不误收聊天正文。
       var bodyKids = root.body.children;
-      for (var b = Math.max(0, bodyKids.length - 8); b < bodyKids.length; b++) {
+      var tail = Date.now() < menuOpenUntil ? 8 : 4;
+      for (var b = Math.max(0, bodyKids.length - tail); b < bodyKids.length; b++) {
         scanLeafCandidates(bodyKids[b], out);
       }
     }
@@ -1255,18 +1258,33 @@
   var scanCount = 0;
   function scanDiagSummary(candidates) {
     var rendered = 0, allow = 0, permanent = 0, reject = 0, review = 0, record = 0, hidden = 0;
-    var samples = [];
+    // samples 采 rendered 候选的可见文本（与是否命中匹配无关）：allowText=0 时
+    // 也能从日志判读是没采到候选、还是文本对不上匹配表。每条截 20 字、
+    // 最多 8 条、去重、总长 <=180，避免刷爆 diag。
+    var samples = [], seenSample = {}, sampleChars = 0;
     for (var i = 0; i < candidates.length; i++) {
       var el = candidates[i]; var t = textOf(el);
       var vis = false; try { vis = isRendered(el); } catch (e) {}
-      if (vis) rendered++; else hidden++;
-      if (isDirectAllowText(t) || isAllowOnceText(t)) { allow++; if (samples.length < 4) samples.push(t); }
+      if (vis) {
+        rendered++;
+        var st = t || norm((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '');
+        if (st && samples.length < 8 && !seenSample[st]) {
+          var cut = st.slice(0, 20);
+          if (sampleChars + cut.length <= 180) {
+            seenSample[st] = 1; samples.push(cut); sampleChars += cut.length;
+          }
+        }
+      } else hidden++;
+      if (isDirectAllowText(t) || isAllowOnceText(t)) allow++;
       if (isPermanentText(t)) permanent++;
       if (isRejectText(t)) reject++;
       if (REVIEW_TEXTS.indexOf(t) !== -1) review++;
       try { if (isRecordContext(el)) record++; } catch (e) {}
     }
-    return 'rendered=' + rendered + ' hidden=' + hidden + ' allowText=' + allow + ' permanent=' + permanent + ' rejectText=' + reject + ' reviewText=' + review + ' recordCtx=' + record + ' samples=[' + samples.join('|') + ']';
+    return {
+      text: 'rendered=' + rendered + ' hidden=' + hidden + ' allowText=' + allow + ' permanent=' + permanent + ' rejectText=' + reject + ' reviewText=' + review + ' recordCtx=' + record + ' samples=[' + samples.join('|') + ']',
+      sig: rendered + '/' + allow + '/' + permanent + '/' + reject + '/' + review
+    };
   }
 
   function scan() {
@@ -1278,10 +1296,11 @@
       var candidates = allCandidates();
       var p1 = findP1Targets(candidates);
       scanCount++;
-      var scanSig = 'cand=' + candidates.length + ' p1=' + p1.length;
+      var summary = scanDiagSummary(candidates);
+      var scanSig = 'cand=' + candidates.length + ' p1=' + p1.length + ' m=' + summary.sig;
       if (scanSig !== lastScanSig || Date.now() - lastScanLogAt >= 30000) {
         if (p1.length) diagLog('found-card p1 text=' + textOf(p1[0]).slice(0, 60));
-        diagLog('scan#' + scanCount + ' ' + scanSig + ' ' + scanDiagSummary(candidates) + ' vis=' + document.visibilityState + ' bg=' + allowBackground + ' level=' + (window.__museAutoApproveLevel || '?'));
+        diagLog('scan#' + scanCount + ' ' + scanSig + ' ' + summary.text + ' vis=' + document.visibilityState + ' bg=' + allowBackground + ' level=' + (window.__museAutoApproveLevel || '?'));
         lastScanSig = scanSig; lastScanLogAt = Date.now();
       }
       if (p1.length) { attemptP1(p1[0]); return; }
