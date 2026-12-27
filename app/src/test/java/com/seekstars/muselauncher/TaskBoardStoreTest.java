@@ -115,7 +115,7 @@ public class TaskBoardStoreTest {
         assertEquals("https://muse.ai/chat/abc", direct.url);
         assertEquals("", direct.title);
         assertEquals("需要点击始终允许", direct.summary);
-        assertEquals("idle-review", direct.source);
+        assertEquals("", direct.source);
 
         TaskBoardStore.ParsedTaskEvent nested = TaskBoardStore.parseEventJson(
                 "\"{\\\"__museTask\\\":true,\\\"type\\\":\\\"started\\\",\\\"url\\\":\\\"https://muse.ai/\\\",\\\"title\\\":\\\"你好\\\"}\"");
