@@ -28,6 +28,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Debug;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -46,6 +47,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.util.LruCache;
 import android.util.SparseArray;
+import android.view.Choreographer;
 import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.LayoutInflater;
@@ -269,6 +271,144 @@ public class MainActivity extends AppCompatActivity {
     private final Map<Long, Long> previewFrameSig = new ConcurrentHashMap<>();
     private final Map<Long, Long> previewLastSaveAtMs = new ConcurrentHashMap<>();
     private boolean previewRealtimeRunning;
+    // gecko23 真窗口：左栏每账号一个持久 GeckoView（renderAccounts 重建
+    // 卡片时复用同一 view，session 不反复摘挂）。非当前账号 session 直接
+    // 挂真窗口实时渲染；当前账号在主区，小窗走抓帧。点击切换时 session
+    // 在真窗口<->主区间转移（单 display），不重载、不清 session 表。
+    private final Map<Long, org.mozilla.geckoview.GeckoView> trueWindowViews =
+            new ConcurrentHashMap<>();
+    private final java.util.Set<Long> trueWindowShownThisRender =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final float TRUE_WINDOW_SCALE = 2.5f;
+    // gecko23 每窗口占用采样：10s 一轮进 diag（真窗口/静态都采）。
+    // per-session 内存/CPU/帧率无公开 API：内存=PSS 按权重分摊估算，
+    // CPU=进程 CPU 按权重分摊估算，帧率=Choreographer 帧计数估算，
+    // 日志字段带 Est 后缀与 basis 说明，不冒充精确值。
+    private static final long WINDOW_USAGE_INTERVAL_MS = 10_000L;
+    private boolean windowUsageRunning;
+    private long windowUsageLastSampleMs;
+    private long windowUsageLastCpuMs;
+    private long windowUsageFrameCount;
+    private long windowUsageLastFrameCount;
+    private final Choreographer.FrameCallback windowUsageFrameCallback =
+            new Choreographer.FrameCallback() {
+                @Override public void doFrame(long frameTimeNanos) {
+                    windowUsageFrameCount++;
+                    if (windowUsageRunning && !isDestroyed()) {
+                        Choreographer.getInstance().postFrameCallback(this);
+                    }
+                }
+            };
+    private final Runnable windowUsageRunnable = new Runnable() {
+        @Override public void run() {
+            if (!windowUsageRunning || isDestroyed()) return;
+            sampleWindowUsage();
+            previewHandler.postDelayed(this, WINDOW_USAGE_INTERVAL_MS);
+        }
+    };
+
+    private boolean trueWindowEnabled() {
+        return USE_GECKO && previewLiveEnabled && railPreviewMode;
+    }
+
+    private boolean isTrueWindowMounted(long acct) {
+        return geckoEngine != null && geckoEngine.isTrueWindowMounted(acct);
+    }
+
+    private void startWindowUsageSampling() {
+        if (windowUsageRunning || isDestroyed()) return;
+        windowUsageRunning = true;
+        windowUsageLastSampleMs = SystemClock.uptimeMillis();
+        windowUsageLastCpuMs = android.os.Process.getElapsedCpuTime();
+        windowUsageLastFrameCount = windowUsageFrameCount;
+        Choreographer.getInstance().removeFrameCallback(windowUsageFrameCallback);
+        Choreographer.getInstance().postFrameCallback(windowUsageFrameCallback);
+        previewHandler.postDelayed(windowUsageRunnable, WINDOW_USAGE_INTERVAL_MS);
+        DiagLog.log("[window-usage]", "sampling start intervalMs="
+                + WINDOW_USAGE_INTERVAL_MS + " mode="
+                + (trueWindowEnabled() ? "truewindow" : "static")
+                + " basis=pss-weighted+cpu-weighted+choreographer-fps-estimate");
+    }
+
+    private void stopWindowUsageSampling() {
+        windowUsageRunning = false;
+        previewHandler.removeCallbacks(windowUsageRunnable);
+        DiagLog.log("[window-usage]", "sampling stop");
+    }
+
+    private void sampleWindowUsage() {
+        if (store == null) return;
+        long now = SystemClock.uptimeMillis();
+        long wallMs = Math.max(1L, now - windowUsageLastSampleMs);
+        long cpuMs = android.os.Process.getElapsedCpuTime();
+        long cpuDeltaMs = Math.max(0L, cpuMs - windowUsageLastCpuMs);
+        int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
+        double processCpuPct = cpuDeltaMs * 100.0 / wallMs / cores;
+        long frames = windowUsageFrameCount - windowUsageLastFrameCount;
+        double appFps = frames * 1000.0 / wallMs;
+        windowUsageLastSampleMs = now;
+        windowUsageLastCpuMs = cpuMs;
+        windowUsageLastFrameCount = windowUsageFrameCount;
+        long processPssKb = 0L;
+        try {
+            Debug.MemoryInfo mi = new Debug.MemoryInfo();
+            Debug.getMemoryInfo(mi);
+            processPssKb = mi.getTotalPss();
+        } catch (Exception ignored) {
+        }
+        long currentId = store.getCurrentId();
+        // 权重：主区 1.5、真窗口 1.0、后台 session 0.7、无 session 0
+        double totalWeight = 0.0;
+        Map<Long, Double> weights = new java.util.HashMap<>();
+        for (Account a : store.all()) {
+            double w = 0.0;
+            if (geckoEngine != null && geckoEngine.hasSession(a.id)) {
+                if (a.id == currentId) w = 1.5;
+                else if (isTrueWindowMounted(a.id)) w = 1.0;
+                else w = 0.7;
+            }
+            weights.put(a.id, w);
+            totalWeight += w;
+        }
+        DiagLog.log("[window-usage]", "summary mode="
+                + (trueWindowEnabled() ? "truewindow" : "static")
+                + " live=" + previewLiveEnabled + " previewMode=" + railPreviewMode
+                + " sessions=" + (geckoEngine != null ? geckoEngine.sessionCount() : -1)
+                + " accounts=" + store.all().size()
+                + " processPssKb=" + processPssKb
+                + String.format(java.util.Locale.US,
+                        " processCpuPct=%.1f appFps=%.1f", processCpuPct, appFps)
+                + " cores=" + cores + " inBackground=" + inBackground
+                + " basis=estimate-no-per-session-api");
+        for (Account a : store.all()) {
+            boolean hasSession = geckoEngine != null && geckoEngine.hasSession(a.id);
+            boolean mounted = isTrueWindowMounted(a.id);
+            boolean isCurrent = a.id == currentId;
+            String mode = !hasSession ? "no-session"
+                    : isCurrent ? "main"
+                    : mounted ? "truewindow" : "static";
+            String state = a.hibernated ? "hibernated"
+                    : !hasSession ? "no-session"
+                    : (geckoEngine.isSessionActive(a.id) ? "active" : "inactive");
+            long created = hasSession ? geckoEngine.sessionCreatedAtMs(a.id) : 0L;
+            long aliveSec = created > 0
+                    ? Math.max(0L, (System.currentTimeMillis() - created) / 1000L) : 0L;
+            double share = totalWeight > 0 ? weights.getOrDefault(a.id, 0.0) / totalWeight : 0.0;
+            long memEstKb = Math.round(processPssKb * share);
+            Bitmap bmp = previewCache.get(a.id);
+            long previewKb = bmp != null && !bmp.isRecycled()
+                    ? bmp.getByteCount() / 1024L : 0L;
+            double fpsEst = (isCurrent || mounted) && hasSession && !inBackground
+                    ? appFps : 0.0;
+            DiagLog.log("[window-usage]", "acct=" + a.id + " mode=" + mode
+                    + " state=" + state + " aliveSec=" + aliveSec
+                    + " memEstKb=" + memEstKb + " previewKb=" + previewKb
+                    + String.format(java.util.Locale.US,
+                            " fpsEst=%.1f cpuEstPct=%.1f", fpsEst, processCpuPct * share)
+                    + " popups=" + (geckoEngine != null ? geckoEngine.popupCount(a.id) : 0)
+                    + " logged=" + a.logged);
+        }
+    }
     private final Handler previewHandler = new Handler(Looper.getMainLooper());
     private final Runnable previewRefreshRunnable = new Runnable() {
         @Override public void run() {
@@ -289,6 +429,9 @@ public class MainActivity extends AppCompatActivity {
                 for (Account a : store.all()) {
                     if (a.hibernated || !geckoEngine.hasSession(a.id)) continue;
                     liveAccounts++;
+                    // gecko23: 真窗口挂载账号已实时渲染，不再抓帧；
+                    // 当前账号（主区）小窗仍抓帧，其余静态走 captureTab。
+                    if (isTrueWindowMounted(a.id)) continue;
                     captureAccountPreview(a.id, "realtime", false);
                 }
             }
@@ -345,6 +488,12 @@ public class MainActivity extends AppCompatActivity {
                 + " inBackground=" + inBackground
                 + " themeGen=" + previewThemeGen);
         updatePreviewRealtime("live-toggle");
+        // gecko23: 闪电开关=真窗口实时/静态切换，重渲染挂载或摘下真窗口
+        DiagLog.log("[truewindow]", "live-toggle enabled=" + enabled
+                + " mode=" + (trueWindowEnabled() ? "truewindow" : "static"));
+        if (railAvatars != null && accountList != null && store != null) {
+            renderAccounts();
+        }
     }
 
     private void updatePreviewRealtime(String reason) {
@@ -2962,6 +3111,16 @@ public class MainActivity extends AppCompatActivity {
         if (fullscreen) return;
         fullscreen = true;
         if (persist) store.setFullscreen(true);
+        // gecko23: 全屏左栏不可见，摘真窗口停渲染（session 保活不关）
+        if (geckoEngine != null) {
+            for (Map.Entry<Long, org.mozilla.geckoview.GeckoView> en
+                    : trueWindowViews.entrySet()) {
+                if (geckoEngine.isTrueWindowMounted(en.getKey())) {
+                    geckoEngine.unmountTrueWindow(en.getKey(), en.getValue(),
+                            "fullscreen");
+                }
+            }
+        }
         rail.setVisibility(View.GONE);
         edgeSwipe.setVisibility(View.VISIBLE);
         // 锁定抽屉，避免左缘手势先被抽屉拦截
@@ -2978,6 +3137,10 @@ public class MainActivity extends AppCompatActivity {
         fullscreen = false;
         if (persist) store.setFullscreen(false);
         rail.setVisibility(View.VISIBLE);
+        // gecko23: 退出全屏重渲染挂回真窗口
+        if (store != null && railAvatars != null && accountList != null) {
+            renderAccounts();
+        }
         edgeSwipe.setVisibility(View.GONE);
         drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED);
     }
@@ -4510,6 +4673,7 @@ public class MainActivity extends AppCompatActivity {
         }
         refreshGlobalSettingsBadgeUi();
         updatePreviewRealtime("onResume");
+        startWindowUsageSampling();
         boolean longBackground = backgroundedAtMs > 0
                 && (SystemClock.uptimeMillis() - backgroundedAtMs) >= STALE_BACKGROUND_RESET_MS;
         boolean needNetworkRecovery = networkResetNeeded || longBackground;
@@ -4765,6 +4929,15 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         stopPreviewRealtime("onDestroy", true);
+        stopWindowUsageSampling();
+        if (geckoEngine != null) {
+            for (Map.Entry<Long, org.mozilla.geckoview.GeckoView> en
+                    : trueWindowViews.entrySet()) {
+                geckoEngine.unmountTrueWindow(en.getKey(), en.getValue(),
+                        "activity-destroy");
+            }
+        }
+        trueWindowViews.clear();
         if (geckoEngine != null) {
             geckoEngine.destroy();
             geckoEngine = null;
@@ -6608,6 +6781,15 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(id);
         if (a == null || a.hibernated) return false;
         Account previous = store.findById(store.getCurrentId());
+        // gecko23: 目标账号 session 若挂左栏真窗口，先摘下再上主区（单
+        // display 转移不重载）；原当前账号 renderAccounts 后挂回真窗口。
+        if (geckoEngine != null && geckoEngine.isTrueWindowMounted(id)) {
+            geckoEngine.unmountTrueWindow(id, trueWindowViews.get(id),
+                    "switch-to-main");
+            DiagLog.log("[truewindow]", "switch acct=" + id + " from="
+                    + (previous != null ? previous.id : -1)
+                    + " source=user-click focus=main-only");
+        }
         boolean existedBefore = webViews.get(a.id) != null;
         DiagLog.log("[switch]", "switchTo acct=" + a.id + " existed=" + existedBefore
                 + " hasSession=" + (geckoEngine != null && geckoEngine.hasSession(a.id))
@@ -7159,6 +7341,7 @@ public class MainActivity extends AppCompatActivity {
         previewViews.clear();
         previewPlaceholders.clear();
         previewBadges.clear();
+        trueWindowShownThisRender.clear();
         String q = query();
         int[] shownRef = new int[]{0};
         Set<Long> pooledIds = renderMergedPoolsInSidebar(tc, q, shownRef);
@@ -7177,6 +7360,24 @@ public class MainActivity extends AppCompatActivity {
         }
         if (!hibernatedList.isEmpty()) {
             accountList.addView(makeDrawerHibernatedGroupCard(tc, hibernatedList, !q.isEmpty()));
+        }
+        // gecko23: 本轮没展示真窗口的账号（切到主区/竖屏/关实时/过滤/
+        // 休眠/删号）摘下 session，防 detached view 继续渲染耗电或双挂。
+        if (geckoEngine != null) {
+            java.util.List<Long> deadTrueWindows = new ArrayList<>();
+            for (Map.Entry<Long, org.mozilla.geckoview.GeckoView> en
+                    : trueWindowViews.entrySet()) {
+                if (store.findById(en.getKey()) == null) {
+                    geckoEngine.unmountTrueWindow(en.getKey(), en.getValue(),
+                            "account-deleted");
+                    deadTrueWindows.add(en.getKey());
+                } else if (!trueWindowShownThisRender.contains(en.getKey())
+                        && geckoEngine.isTrueWindowMounted(en.getKey())) {
+                    geckoEngine.unmountTrueWindow(en.getKey(), en.getValue(),
+                            "not-shown-render");
+                }
+            }
+            for (Long dead : deadTrueWindows) trueWindowViews.remove(dead);
         }
         accCount.setText(getString(R.string.accounts_count_fmt, store.all().size()));
         emptyState.setVisibility(store.all().isEmpty() ? View.VISIBLE : View.GONE);
@@ -7536,6 +7737,7 @@ public class MainActivity extends AppCompatActivity {
         String text = null;
         if ("dom-fallback".equals(source)) text = "DOM 预览 · 非截图";
         else if ("static".equals(source)) text = "静态帧 · 抓帧失败";
+        else if ("truewindow".equals(source)) text = "真窗口 · 实时";
         if (text == null) {
             badge.setVisibility(View.GONE);
             return;
@@ -7665,8 +7867,87 @@ public class MainActivity extends AppCompatActivity {
         return row;
     }
 
-    /** 账号小窗预览：整宽 16:10，缓存图 centerCrop，未打开/无缓存占位。 */
+    /** gecko23 真窗口小窗：持久 GeckoView 按 2.5 倍布局渲染后缩放显示
+     *  （页面 viewport 约 460dp 宽，缩略图可读；直接按卡片尺寸渲染
+     *  viewport 太窄布局挤压）。触摸盾盖住真窗口：点击只切换账号、
+     *  长按只开菜单，输入/焦点/键盘永远只给主区。挂载失败返回 null
+     *  回退抓帧预览，不假装真窗口。 */
+    private View makeTrueWindowPreview(Account a) {
+        org.mozilla.geckoview.GeckoView gv = trueWindowViews.get(a.id);
+        if (gv == null) {
+            gv = new org.mozilla.geckoview.GeckoView(this);
+            gv.setFocusable(false);
+            gv.setFocusableInTouchMode(false);
+            trueWindowViews.put(a.id, gv);
+        }
+        if (!geckoEngine.mountTrueWindow(a.id, gv)) {
+            DiagLog.log("[truewindow]", "mount FAILED acct=" + a.id
+                    + " fallback=capture-preview current=" + store.getCurrentId());
+            return null;
+        }
+        trueWindowShownThisRender.add(a.id);
+        FrameLayout frame = new FrameLayout(this);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(themeCardBg());
+        bg.setCornerRadius(dp(10));
+        frame.setBackground(bg);
+        frame.setClipToOutline(true);
+        frame.setClipChildren(true);
+        frame.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(10));
+            }
+        });
+        int frameW = dp(Math.max(1, railWidthDp - 28));
+        int frameH = dp(previewHeightDp());
+        ViewGroup parent = (ViewGroup) gv.getParent();
+        if (parent != null) parent.removeView(gv);
+        gv.setLayoutParams(new FrameLayout.LayoutParams(
+                Math.round(frameW * TRUE_WINDOW_SCALE),
+                Math.round(frameH * TRUE_WINDOW_SCALE)));
+        gv.setPivotX(0f);
+        gv.setPivotY(0f);
+        gv.setScaleX(1f / TRUE_WINDOW_SCALE);
+        gv.setScaleY(1f / TRUE_WINDOW_SCALE);
+        frame.addView(gv);
+        // 触摸盾：拦截全部触摸转发卡片点击/长按，真窗口不进页面输入
+        View shield = new View(this);
+        shield.setBackgroundColor(Color.TRANSPARENT);
+        shield.setContentDescription(a.name);
+        shield.setOnClickListener(v -> {
+            ViewGroup p = (ViewGroup) frame.getParent();
+            DiagLog.log("[truewindow]", "click acct=" + a.id
+                    + " source=shield current=" + store.getCurrentId());
+            if (p != null) p.performClick();
+        });
+        shield.setOnLongClickListener(v -> {
+            ViewGroup p = (ViewGroup) frame.getParent();
+            return p != null && p.performLongClick();
+        });
+        frame.addView(shield, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView badge = new TextView(this);
+        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
+        badgeLp.leftMargin = dp(6);
+        badgeLp.bottomMargin = dp(6);
+        frame.addView(badge, badgeLp);
+        stylePreviewBadge(badge, "truewindow");
+        previewBadges.computeIfAbsent(a.id, k -> new ArrayList<>()).add(badge);
+        previewSourceByAccount.put(a.id, "truewindow");
+        return frame;
+    }
+
+    /** 账号小窗预览：整宽 16:10，缓存图 centerCrop，未打开/无缓存占位。
+     *  gecko23: 横屏+实时开+非当前+已开 session 走真窗口实时渲染。 */
     private View makeAccountPreview(Context tc, Account a) {
+        if (trueWindowEnabled() && geckoEngine != null && !a.hibernated
+                && a.id != store.getCurrentId() && geckoEngine.hasSession(a.id)) {
+            View tw = makeTrueWindowPreview(a);
+            if (tw != null) return tw;
+        }
         FrameLayout frame = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(themeCardBg());
