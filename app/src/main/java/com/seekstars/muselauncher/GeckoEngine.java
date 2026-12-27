@@ -470,6 +470,17 @@ public final class GeckoEngine {
             if (callback != null) callback.onReceiveValue("null");
             return;
         }
+        // 任务探针同样不再走页面 eval：拦截 start/stop 改下发
+        // taskprobe-control，由 taskprobe.js 在隔离世界 DOM 探测，
+        // 回传走隔离桥 MuseTask.onTaskEvent，调用点零改动。
+        if (script.contains("__museTaskProbe.start()")) {
+            taskProbeControl(accountId, "start", callback);
+            return;
+        }
+        if (script.contains("__museTaskProbe.stop()")) {
+            taskProbeControl(accountId, "stop", callback);
+            return;
+        }
         evalRetry(accountId, script, callback, 0);
     }
 
@@ -552,6 +563,40 @@ public final class GeckoEngine {
         }
         mainHandler.postDelayed(() -> quotaControlRetry(
                 accountId, mode, cachedActionId, force, callback, attempt + 1), 1200L);
+    }
+
+    private void taskProbeControl(long accountId, @NonNull String action,
+                                  @Nullable ValueCallback<String> callback) {
+        taskProbeControlRetry(accountId, action, callback, 0);
+    }
+
+    private void taskProbeControlRetry(long accountId, @NonNull String action,
+                                       @Nullable ValueCallback<String> callback, int attempt) {
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port != null) {
+            try {
+                JSONObject msg = new JSONObject();
+                msg.put("type", "taskprobe-control");
+                msg.put("action", action);
+                port.postMessage(msg);
+                DiagLog.log("[taskboard]", "stage=control-dispatched acct=" + accountId
+                        + " action=" + action + " attempt=" + attempt);
+            } catch (Exception e) {
+                DiagLog.log("[taskboard]", "stage=control-dispatch FAILED acct=" + accountId
+                        + " action=" + action + " " + e.getClass().getSimpleName());
+            }
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        if (attempt >= 5) {
+            DiagLog.log("[taskboard]", "stage=control-dropped (no top port) acct=" + accountId
+                    + " action=" + action + " hasSession=" + (s != null));
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        mainHandler.postDelayed(
+                () -> taskProbeControlRetry(accountId, action, callback, attempt + 1), 1200L);
     }
 
     private void evalRetry(long accountId, @NonNull String script,
@@ -829,6 +874,7 @@ public final class GeckoEngine {
                         + " hookInstalled=" + msg.optBoolean("hookInstalled")
                         + " autoapproveModule=" + msg.optBoolean("autoapproveModule")
                         + " quotaModule=" + msg.optBoolean("quotaModule")
+                        + " taskprobeModule=" + msg.optBoolean("taskprobeModule")
                         + " readyState=" + msg.optString("readyState")
                         + " registered=" + (top && sender != null && port != null)
                         + " url=" + DiagLog.safeUrl(msg.optString("url")));
@@ -840,6 +886,7 @@ public final class GeckoEngine {
                 if (text.length() > 700) text = text.substring(0, 700);
                 String tag = "autoapprove".equals(kind) ? "[autoapprove]"
                         : "briefing".equals(kind) ? "[briefing]"
+                        : "taskboard".equals(kind) ? "[taskboard]"
                         : "quota".equals(kind) ? "[quota]"
                         : "chain".equals(kind) ? "[chain]" : "[gecko-js]";
                 DiagLog.log(tag, "acct=" + accountId + " " + text);
