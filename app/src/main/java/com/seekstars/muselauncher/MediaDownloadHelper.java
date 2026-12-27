@@ -1106,6 +1106,22 @@ public final class MediaDownloadHelper {
             String proxyUrl,
             String customTreeUri,
             DownloadProgressListener listener) throws IOException {
+        return downloadHttpToMediaStore(ctx, urlStr, userAgent, referer, contentDisposition,
+                mimeType, cookieManager, proxyUrl, customTreeUri, listener, null);
+    }
+
+    public static SavedMedia downloadHttpToMediaStore(
+            Context ctx,
+            String urlStr,
+            String userAgent,
+            String referer,
+            String contentDisposition,
+            String mimeType,
+            CookieManager cookieManager,
+            String proxyUrl,
+            String customTreeUri,
+            DownloadProgressListener listener,
+            String cookieHeader) throws IOException {
         if (listener != null && listener.isCancelled()) {
             throw new DownloadCancelledException();
         }
@@ -1129,7 +1145,7 @@ public final class MediaDownloadHelper {
                 }
             }
             return downloadViaHttpInternal(ctx, urlStr, userAgent, referer, contentDisposition,
-                    mimeType, cookieManager, effectiveProxyUrl, customTreeUri, listener);
+                    mimeType, cookieManager, effectiveProxyUrl, customTreeUri, listener, cookieHeader);
         } finally {
             if (tempRelay != null) tempRelay.stop();
         }
@@ -1145,7 +1161,7 @@ public final class MediaDownloadHelper {
             CookieManager cookieManager,
             String proxyUrl,
             String customTreeUri,
-            DownloadProgressListener listener) throws IOException {
+            DownloadProgressListener listener, String cookieHeader) throws IOException {
         ProxySpec proxySpec = parseProxy(proxyUrl);
         if (proxySpec != null && proxySpec.user != null) {
             System.setProperty("jdk.http.auth.tunneling.disabledSchemes", "");
@@ -1187,11 +1203,12 @@ public final class MediaDownloadHelper {
             if (referer != null && !referer.isEmpty()) {
                 conn.setRequestProperty("Referer", referer);
             }
-            if (cookieManager != null) {
-                String cookies = cookieManager.getCookie(currentUrl);
-                if (cookies != null && !cookies.isEmpty()) {
-                    conn.setRequestProperty("Cookie", cookies);
-                }
+            String cookies = cookieHeader;
+            if ((cookies == null || cookies.isEmpty()) && cookieManager != null) {
+                cookies = cookieManager.getCookie(currentUrl);
+            }
+            if (cookies != null && !cookies.isEmpty()) {
+                conn.setRequestProperty("Cookie", cookies);
             }
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_MOVED_PERM
