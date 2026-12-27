@@ -4,6 +4,8 @@
     <string name="drawer_title">Muse 账号</string>
     <string name="accounts_count_fmt">%d 个账号 · 相互隔离</string>
     <string name="add_account">添加 Muse 账号</string>
+    <string name="btn_keepalive_on">保活开</string>
+    <string name="btn_keepalive_off">保活关</string>
     <string name="add_account_sub">新开一个独立无痕的 muse.ai 页面</string>
     <string name="drawer_footnote">每个账号使用完全隔离的存储环境，登录后状态持久保留，账号之间互不串数据。</string>
     <string name="drawer_footnote_short">各账号独立隔离存储 · 互不串数据</string>
