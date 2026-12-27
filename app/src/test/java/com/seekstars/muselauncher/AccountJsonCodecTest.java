@@ -112,6 +112,45 @@ public class AccountJsonCodecTest {
         }
     }
 
+    /** gecko22：本机 store 往返保留登录结论、证据时间与休眠态。 */
+    @Test
+    public void roundTrip_preservesLoginEvidenceAndHibernated() {
+        Account a = new Account(11, "Muse 11");
+        a.logged = true;
+        a.loginEvidenceAtMs = 1_700_000_000_000L;
+        a.hibernated = true;
+        a.weeklyPercentUsed = 99;
+        List<Account> back = AccountJsonCodec.fromJsonOrNull(
+                AccountJsonCodec.toJson(java.util.Collections.singletonList(a)));
+        assertEquals(1, back.size());
+        assertTrue(back.get(0).logged);
+        assertEquals(1_700_000_000_000L, back.get(0).loginEvidenceAtMs);
+        assertTrue(back.get(0).hibernated);
+        assertEquals(99, back.get(0).weeklyPercentUsed);
+
+        Account loggedOut = new Account(13, "Muse 13");
+        loggedOut.logged = false;
+        loggedOut.loginEvidenceAtMs = -1L;
+        loggedOut.weeklyPercentUsed = 99;
+        List<Account> outBack = AccountJsonCodec.fromJsonOrNull(
+                AccountJsonCodec.toJson(java.util.Collections.singletonList(loggedOut)));
+        assertFalse(outBack.get(0).logged);
+        assertEquals(-1L, outBack.get(0).loginEvidenceAtMs);
+    }
+
+    /** 备份导出不带登录结论/证据（干净副本），导入不会假阳性已登录。 */
+    @Test
+    public void backupExport_doesNotCarryLoginState() {
+        Account a = new Account(12, "Muse 12");
+        a.logged = true;
+        a.loginEvidenceAtMs = 1_700_000_000_000L;
+        List<Account> back = AccountBackup.parseImport(
+                AccountBackup.exportJson(java.util.Collections.singletonList(a)));
+        assertEquals(1, back.size());
+        assertFalse(back.get(0).logged);
+        assertEquals(0L, back.get(0).loginEvidenceAtMs);
+    }
+
     /** 旧数据 + hasImage 非法类型：回退默认值，不影响其余字段 */
     @Test
     public void malformedImageField_fallsBackToDefaults() {
