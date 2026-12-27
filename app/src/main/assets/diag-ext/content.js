@@ -4,6 +4,8 @@
 //          eval 降级到本隔离世界执行（DOM 探针可用，fiber 不可见）
 //       3) AutoApprove 在隔离世界执行（autoapprove.js 同目录先加载），
 //          native 只下发 autoapprove-control 策略，不依赖页面注入/CSP
+//       4) 额度探针在隔离世界执行（quota.js 同目录先加载），native 下发
+//          quota-control 触发，[quota] 四段打点 req/resp/parse/emit
 // 全链路打点：[chain] 扩展注入/content-hello/hook/CSP/eval 路径，
 // [autoapprove] 引擎 start/scan/click（autoapprove.js 内），均带 acct（native 补）
 // 脱敏：URL 去 query，文本截断，敏感键打码（native 侧再兜底）。
@@ -455,6 +457,20 @@
         }
         send({ type: "autoapprove-ack", action: msg.action, level: msg.level,
           running: !!(aa && aa.isRunning()), url: safeUrl(location.href) });
+      } else if (msg.type === "quota-control") {
+        var qp = window.__museQuotaProbe;
+        diag("quota", "[quota] stage=req control-received mode=" + msg.mode +
+          " force=" + !!msg.force + " module=" + (qp ? qp.version : "MISSING") +
+          " top=" + (window === window.top));
+        try {
+          if (!qp) throw new Error("quota.js not loaded");
+          qp.probe({ mode: msg.mode, cachedActionId: msg.cachedActionId || "",
+            accountId: msg.accountId || 0, force: !!msg.force,
+            source: msg.source || "native" });
+        } catch (e) {
+          diag("quota", "[quota] stage=req control-FAILED " + e.message);
+        }
+        send({ type: "quota-ack", mode: msg.mode, url: safeUrl(location.href) });
       } else if (msg.type === "eval" || msg.type === "autoapprove" || msg.type === "probe") {
         if (evalMode === "isolated" || !hookInstalled) {
           if (evalMode !== "isolated") {
@@ -500,9 +516,11 @@
   // 避免 iframe（cvm 等）后连接覆盖顶层 port 导致探针/自动同意脚本落进 iframe。
   send({ type: "content-hello", top: window === window.top, url: safeUrl(location.href),
     hookInstalled: hookInstalled, autoapproveModule: !!(window.__museAutoApprove),
+    quotaModule: !!(window.__museQuotaProbe),
     readyState: document.readyState });
   diag("chain", "content-loaded url=" + safeUrl(location.href) + " top=" + (window === window.top) +
     " readyState=" + document.readyState + " hookInstalled=" + hookInstalled +
     " autoapproveModule=" + (window.__museAutoApprove ? window.__museAutoApprove.version : "MISSING") +
+    " quotaModule=" + (window.__museQuotaProbe ? window.__museQuotaProbe.version : "MISSING") +
     " port=" + !!port);
 })();
