@@ -1,7 +1,11 @@
 // Muse Launcher 内置扩展 content script（document_start, all_frames）
 // 职责：1) 页面世界 hook 注入（WS/fetch/XHR/RTC/Worker/WebCodecs/canvas）
-//       2) native <-> page JS eval 桥（JsBridge）
-//       3) AutoApprove 脚本执行通道（native 下发脚本，页面世界执行）
+//       2) native <-> page JS eval 桥（JsBridge）；页面 hook 被 CSP 拦时
+//          eval 降级到本隔离世界执行（DOM 探针可用，fiber 不可见）
+//       3) AutoApprove 在隔离世界执行（autoapprove.js 同目录先加载），
+//          native 只下发 autoapprove-control 策略，不依赖页面注入/CSP
+// 全链路打点：[chain] 扩展注入/content-hello/hook/CSP/eval 路径，
+// [autoapprove] 引擎 start/scan/click（autoapprove.js 内），均带 acct（native 补）
 // 脱敏：URL 去 query，文本截断，敏感键打码（native 侧再兜底）。
 (function () {
   "use strict";
@@ -24,6 +28,35 @@
   function diag(kind, text) {
     send({ type: "diag", kind: kind, text: String(text).slice(0, 600), url: safeUrl(location.href), top: window === window.top });
   }
+  // 隔离世界 diag 出口：autoapprove.js 的 diagLog 走这里直达 native，
+  // 不经页面 postMessage（CSP 拦页面注入时依然可用）。
+  window.__museDiagLog = function (kind, msg) { diag(kind, msg); };
+  window.__museAutoApproveWorld = "isolated";
+  var hookInstalled = false;
+  var evalMode = "page"; // page | isolated（hook 被拦后锁定 isolated 防双跑）
+  var injectAt = Date.now();
+  // 隔离世界桥垫片：eval 降级隔离执行时探针脚本调用 MuseTask 等仍能回 native
+  function isoBridge(name, methods) {
+    var obj = {};
+    methods.forEach(function (m) {
+      obj[m] = function () {
+        var args = Array.prototype.slice.call(arguments);
+        if (m !== "onChunk" && m !== "onMediaChunk") diag("bridge", name + "." + m + " (isolated)");
+        send({ type: "bridge", name: name, method: m, args: args, url: safeUrl(location.href) });
+      };
+    });
+    return obj;
+  }
+  window.MuseTask = isoBridge("MuseTask", ["onTaskEvent"]);
+  window.MuseNotify = isoBridge("MuseNotify", ["onNotifyEvent"]);
+  window.MuseFuelNative = isoBridge("MuseFuelNative", ["onFuelEvent"]);
+  window.MusePool = isoBridge("MusePool", ["onPoolEvent", "onMediaBegin", "onMediaChunk",
+    "onMediaEnd", "onHandoffStreamConsumed", "onHandoffRevealReady", "onProfileSync",
+    "onStandaloneQuota"]);
+  var isoCancelled = {};
+  window.__museCancelDownload = function (token) { isoCancelled[token] = true; };
+  window.MuseDownload = isoBridge("MuseDownload", ["onBegin", "onChunk", "onEnd", "onFetchFailed"]);
+  window.MuseDownload.isCancelled = function (token) { return !!isoCancelled[token]; };
 
   // ---- 页面世界脚本：hook + eval 执行器 ----
   // 以函数 toString 注入，避免字符串转义；CSP 拦截时降级为 wrappedJSObject 基础 hook。
@@ -339,20 +372,40 @@
   }
 
   try {
+    document.addEventListener("securitypolicyviolation", function (ev) {
+      diag("chain", "csp-violation directive=" + (ev.violatedDirective || ev.effectiveDirective || "?") +
+        " blocked=" + String(ev.blockedURI || "").slice(0, 80) + " disposition=" + (ev.disposition || "?"));
+    }, true);
+  } catch (e) {}
+  try {
     var script = document.createElement("script");
     script.textContent = "(" + pageMain.toString() + ")(" + JSON.stringify(NONCE) + ");";
     (document.documentElement || document.head || document).appendChild(script);
     script.remove();
+    diag("chain", "page-inject-attempted top=" + (window === window.top) + " readyState=" + document.readyState);
   } catch (e) {
     diag("hook", "page-inject-failed " + e.message);
   }
+  setTimeout(function () {
+    if (!hookInstalled) {
+      diag("chain", "hook-NOT-installed after " + (Date.now() - injectAt) + "ms suspected-csp top=" +
+        (window === window.top) + " evalMode->isolated autoapprove=isolated-unaffected");
+      if (evalMode === "page") evalMode = "isolated";
+    }
+  }, 1500);
 
   // 页面 -> native（diag / eval-result）
   window.addEventListener("message", function (ev) {
     if (ev.source !== window) return;
     var d = ev.data;
     if (!d || d.__muse !== NONCE) return;
-    if (d.type === "diag") diag(d.kind || "js", d.text || "");
+    if (d.type === "diag") {
+      if (d.kind === "hook" && String(d.text).indexOf("installed") === 0) {
+        hookInstalled = true;
+        diag("chain", "hook-installed confirmed in " + (Date.now() - injectAt) + "ms top=" + (window === window.top));
+      }
+      diag(d.kind || "js", d.text || "");
+    }
     else if (d.type === "bridge") {
       send({ type: "bridge", name: d.name, method: d.method, args: d.args, url: safeUrl(location.href) });
     }
@@ -361,13 +414,59 @@
     }
   });
 
-  // native -> 页面（eval / autoapprove 脚本 / probe）
+  function evalIsolated(msg) {
+    var result = null, error = null;
+    try {
+      result = (0, eval)(msg.script);
+      if (result && typeof result.then === "function") {
+        result.then(function (v) { replyIso(v, null); },
+          function (e) { replyIso(null, String(e && e.message || e)); });
+        return;
+      }
+    } catch (e) { error = String(e && e.message || e); }
+    replyIso(result, error);
+    function replyIso(v, err) {
+      var out, kind = typeof v;
+      try { out = v === undefined ? null : (kind === "string" || kind === "number" || kind === "boolean" ? v : JSON.stringify(v)); }
+      catch (e) { out = String(v); kind = "string"; }
+      if (err) diag("chain", "eval-isolated-error id=" + msg.id + " " + String(err).slice(0, 200));
+      send({ type: "eval-result", id: msg.id, result: out, kind: kind, error: err, url: safeUrl(location.href) });
+    }
+  }
+
+  // native -> 隔离世界（autoapprove-control）/ 页面或隔离 eval
   if (port) {
     port.onMessage.addListener(function (msg) {
       if (!msg) return;
-      if (msg.type === "eval" || msg.type === "autoapprove" || msg.type === "probe") {
-        window.postMessage({ __muse: NONCE, type: "eval", id: msg.id, script: msg.script }, "*");
+      if (msg.type === "autoapprove-control") {
+        var aa = window.__museAutoApprove;
+        diag("autoapprove", "[autoapprove] control-received action=" + msg.action +
+          " level=" + msg.level + " bg=" + !!msg.allowBackground +
+          " module=" + (aa ? aa.version : "MISSING") + " top=" + (window === window.top));
+        try {
+          if (!aa) throw new Error("autoapprove.js not loaded");
+          window.__museAutoApproveLevel = msg.level;
+          if (msg.action === "start") aa.start(!!msg.allowBackground);
+          else if (msg.action === "stop") aa.stop();
+          diag("autoapprove", "[autoapprove] control-applied action=" + msg.action +
+            " running=" + aa.isRunning() + " stats=" + JSON.stringify(aa.stats()));
+        } catch (e) {
+          diag("autoapprove", "[autoapprove] control-FAILED action=" + msg.action + " " + e.message);
+        }
+        send({ type: "autoapprove-ack", action: msg.action, level: msg.level,
+          running: !!(aa && aa.isRunning()), url: safeUrl(location.href) });
+      } else if (msg.type === "eval" || msg.type === "autoapprove" || msg.type === "probe") {
+        if (evalMode === "isolated" || !hookInstalled) {
+          if (evalMode !== "isolated") {
+            evalMode = "isolated";
+            diag("chain", "eval-mode->isolated (hook not installed) id=" + msg.id);
+          }
+          evalIsolated(msg);
+        } else {
+          window.postMessage({ __muse: NONCE, type: "eval", id: msg.id, script: msg.script }, "*");
+        }
       } else if (msg.type === "download-cancel") {
+        if (window.__museCancelDownload) window.__museCancelDownload(String(msg.token || ""));
         window.postMessage({ __muse: NONCE, type: "eval", id: -1,
           script: "window.__museCancelDownload&&window.__museCancelDownload(" +
             JSON.stringify(String(msg.token || "")) + ")" }, "*");
@@ -399,6 +498,11 @@
 
   // hello：native 据此只把顶层 frame 的 port 注册为 eval 通道，
   // 避免 iframe（cvm 等）后连接覆盖顶层 port 导致探针/自动同意脚本落进 iframe。
-  send({ type: "content-hello", top: window === window.top, url: safeUrl(location.href) });
-  diag("content", "loaded url=" + safeUrl(location.href) + " top=" + (window === window.top));
+  send({ type: "content-hello", top: window === window.top, url: safeUrl(location.href),
+    hookInstalled: hookInstalled, autoapproveModule: !!(window.__museAutoApprove),
+    readyState: document.readyState });
+  diag("chain", "content-loaded url=" + safeUrl(location.href) + " top=" + (window === window.top) +
+    " readyState=" + document.readyState + " hookInstalled=" + hookInstalled +
+    " autoapproveModule=" + (window.__museAutoApprove ? window.__museAutoApprove.version : "MISSING") +
+    " port=" + !!port);
 })();
