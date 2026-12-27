@@ -123,6 +123,8 @@ public final class GeckoEngine {
     private final Map<GeckoSession, WebExtension.Port> contentPorts = new ConcurrentHashMap<>();
     private WebExtension.Port backgroundPort;
     private long currentAccountId = -1L;
+    private int maxAliveSessions;
+    private int autoApproveLevel = -1;
     private boolean canGoBack;
     private boolean canGoForward;
 
@@ -145,7 +147,8 @@ public final class GeckoEngine {
                        @NonNull Host host, int maxAliveSessions) {
         this.activity = activity;
         this.host = host;
-        this.sessions = new LruAccountRegistry<>(Math.max(1, maxAliveSessions));
+        this.maxAliveSessions = Math.max(1, maxAliveSessions);
+        this.sessions = new LruAccountRegistry<>(this.maxAliveSessions);
         this.view = new GeckoView(activity);
         view.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -180,7 +183,7 @@ public final class GeckoEngine {
                 sess.getWebExtensionController()
                         .setMessageDelegate(extension, messageDelegate, NATIVE_APP);
             }
-            DiagLog.log("[gecko]", "diag-ext delegate rebound");
+            DiagLog.log("[chain]", "diag-ext delegate rebound sessions=" + sessionAccount.size());
         }
     }
 
@@ -198,7 +201,7 @@ public final class GeckoEngine {
                             s.getWebExtensionController()
                                     .setMessageDelegate(ext, messageDelegate, NATIVE_APP);
                         }
-                        DiagLog.log("[gecko]", "diag-ext installed id=" + ext.id);
+                        DiagLog.log("[chain]", "diag-ext installed id=" + ext.id + " sessions=" + sessionAccount.size());
                         List<Runnable> loads;
                         synchronized (pendingExtensionLoads) {
                             loads = new ArrayList<>(pendingExtensionLoads);
@@ -207,11 +210,11 @@ public final class GeckoEngine {
                         for (Runnable r : loads) r.run();
                         if (lastProxyMessage != null) sendBackground(lastProxyMessage);
                     },
-                    error -> DiagLog.log("[gecko]", "diag-ext install FAILED "
+                    error -> DiagLog.log("[chain]", "diag-ext install FAILED "
                             + (error != null ? error.getClass().getSimpleName() + ":"
                             + DiagLog.sanitize(String.valueOf(error.getMessage())) : "null")));
         } catch (Exception e) {
-            DiagLog.log("[gecko]", "diag-ext install exception " + e.getClass().getSimpleName());
+            DiagLog.log("[chain]", "diag-ext install exception " + e.getClass().getSimpleName());
         }
     }
 
@@ -236,7 +239,7 @@ public final class GeckoEngine {
             pendingExtensionLoads.add(load);
         }
         mainHandler.postDelayed(load, 3000L);
-        DiagLog.log("[gecko]", "load queued until diag-ext ready " + DiagLog.safeUrl(url));
+        DiagLog.log("[chain]", "load queued until diag-ext ready " + DiagLog.safeUrl(url));
     }
 
     private GeckoSession newSession(@NonNull String contextId, long accountId) {
@@ -277,6 +280,7 @@ public final class GeckoEngine {
                                    @Nullable Set<Long> protectedIds, boolean show) {
         ensureStarted();
         GeckoSession existing = sessions.get(accountId);
+        long previousAccountId = currentAccountId;
         if (show) currentAccountId = accountId;
         if (existing != null) {
             existing.setActive(true);
@@ -285,28 +289,33 @@ public final class GeckoEngine {
                 showSession(stack != null && !stack.isEmpty()
                         ? stack.get(stack.size() - 1) : existing);
             }
-            DiagLog.log("[gecko]", "activate existing acct=" + accountId
-                    + " url=" + DiagLog.safeUrl(urls.get(accountId)));
+            DiagLog.log("[switch]", "reuse acct=" + accountId + " from=" + previousAccountId
+                    + " show=" + show + " loadUri=no reload=no sessions=" + sessions.size()
+                    + "/" + maxAliveSessions + " url=" + DiagLog.safeUrl(urls.get(accountId)));
             return false;
         }
         GeckoSession s = newSession(contextIdForAccount(accountId), accountId);
         s.open(runtime(activity));
         sessions.put(accountId, s);
         if (show) showSession(s);
+        // touchAndEvict 已把驱逐项移出注册表，先 snapshot 拿旧 session 才能真正 close
+        Map<Long, GeckoSession> beforeEvict = sessions.snapshot();
         for (long evictedId : sessions.touchAndEvict(accountId, s, protectedIds)) {
-            GeckoSession old = sessions.remove(evictedId);
-            if (old != null) {
-                DiagLog.log("[gecko]", "lru evict acct=" + evictedId);
-                closeSessionTree(evictedId, old);
-            }
+            GeckoSession old = beforeEvict.get(evictedId);
+            DiagLog.log("[switch]", "lru-evict acct=" + evictedId + " closed=" + (old != null)
+                    + " capacity=" + maxAliveSessions);
+            if (old != null) closeSessionTree(evictedId, old);
         }
-        DiagLog.log("[gecko]", "activate new acct=" + accountId + " show=" + show
-                + " load=" + DiagLog.safeUrl(startUrl));
+        DiagLog.log("[switch]", "new acct=" + accountId + " from=" + previousAccountId
+                + " show=" + show + " loadUri=yes sessions=" + sessions.size()
+                + "/" + maxAliveSessions + " load=" + DiagLog.safeUrl(startUrl));
         loadWhenExtensionReady(s, startUrl);
         return true;
     }
 
     private void showSession(@NonNull GeckoSession s) {
+        DiagLog.log("[switch]", "showSession acct=" + accountOf(s)
+                + " sameAsCurrent=" + (view.getSession() == s));
         view.setSession(s);
         canGoBack = false;
         canGoForward = false;
@@ -340,6 +349,8 @@ public final class GeckoEngine {
     /** 关闭账号 session（保留 contextId 数据，登录态可恢复）。 */
     public void closeAccount(long accountId) {
         GeckoSession s = sessions.remove(accountId);
+        DiagLog.log("[switch]", "close acct=" + accountId + " hadSession=" + (s != null)
+                + " sessions=" + sessions.size() + "/" + maxAliveSessions);
         if (s != null) closeSessionTree(accountId, s);
         if (currentAccountId == accountId) currentAccountId = -1L;
     }
@@ -397,9 +408,69 @@ public final class GeckoEngine {
      * callback 收到 JSON 编码结果字符串（与 WebView ValueCallback 语义一致，
      * 字符串结果带引号），失败/超时收到 "null"。
      */
+    /** MainActivity 同步当前自动审批等级，供 control 下发与日志标注。 */
+    public void setAutoApproveLevel(int level) {
+        autoApproveLevel = level;
+        DiagLog.log("[autoapprove]", "level-set L" + level);
+    }
+
+    public int autoApproveLevel() {
+        return autoApproveLevel;
+    }
+
     public void eval(long accountId, @NonNull String script,
                      @Nullable ValueCallback<String> callback) {
+        // AutoApprove 不再走页面 eval（CSP 可拦内联注入致静默失效）：
+        // 拦截 start/stop 脚本，改下发 control 到 content script 隔离世界
+        // 执行 autoapprove.js。原 evaluateJavascript 调用点零改动全覆盖。
+        if (script.contains("__museAutoApprove.start(")) {
+            boolean bg = script.contains("__museAutoApprove.start(true)");
+            autoApproveControl(accountId, "start", bg, callback);
+            return;
+        }
+        if (script.contains("__museAutoApprove.stop")) {
+            autoApproveControl(accountId, "stop", false, callback);
+            return;
+        }
         evalRetry(accountId, script, callback, 0);
+    }
+
+    private void autoApproveControl(long accountId, @NonNull String action, boolean bg,
+                                    @Nullable ValueCallback<String> callback) {
+        autoApproveControlRetry(accountId, action, bg, callback, 0);
+    }
+
+    private void autoApproveControlRetry(long accountId, @NonNull String action, boolean bg,
+                                         @Nullable ValueCallback<String> callback, int attempt) {
+        GeckoSession s = sessions.get(accountId);
+        WebExtension.Port port = s != null ? contentPorts.get(s) : null;
+        if (port != null) {
+            try {
+                JSONObject msg = new JSONObject();
+                msg.put("type", "autoapprove-control");
+                msg.put("action", action);
+                msg.put("allowBackground", bg);
+                msg.put("level", autoApproveLevel);
+                port.postMessage(msg);
+                DiagLog.log("[autoapprove]", "control-dispatched acct=" + accountId
+                        + " action=" + action + " level=L" + autoApproveLevel + " bg=" + bg
+                        + " attempt=" + attempt);
+            } catch (Exception e) {
+                DiagLog.log("[autoapprove]", "control-dispatch FAILED acct=" + accountId
+                        + " action=" + action + " " + e.getClass().getSimpleName());
+            }
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        if (attempt >= 5) {
+            DiagLog.log("[autoapprove]", "control-dropped (no top port) acct=" + accountId
+                    + " action=" + action + " level=L" + autoApproveLevel
+                    + " hasSession=" + (s != null));
+            if (callback != null) callback.onReceiveValue("null");
+            return;
+        }
+        mainHandler.postDelayed(
+                () -> autoApproveControlRetry(accountId, action, bg, callback, attempt + 1), 1200L);
     }
 
     private void evalRetry(long accountId, @NonNull String script,
@@ -626,7 +697,7 @@ public final class GeckoEngine {
                     GeckoSession senderSession = port.sender.session;
                     if (senderSession == null) {
                         backgroundPort = port;
-                        DiagLog.log("[gecko]", "background port connected");
+                        DiagLog.log("[chain]", "background port connected");
                         if (lastProxyMessage != null) sendBackground(lastProxyMessage);
                         List<JSONObject> queued;
                         synchronized (pendingBackground) {
@@ -638,7 +709,7 @@ public final class GeckoEngine {
                         // 不在此注册 eval port：all_frames 下 iframe 也会连接，
                         // 后连的 iframe 会覆盖顶层 port，探针/自动同意脚本
                         // 落进 iframe 失效。等 content-hello 确认顶层再注册。
-                        DiagLog.log("[gecko]", "content port connected acct="
+                        DiagLog.log("[chain]", "content port connected acct="
                                 + accountOf(senderSession) + " url="
                                 + DiagLog.safeUrl(port.sender.url));
                     }
@@ -653,6 +724,9 @@ public final class GeckoEngine {
 
                         @Override
                         public void onDisconnect(@NonNull WebExtension.Port p) {
+                            DiagLog.log("[chain]", "port disconnected acct="
+                                    + accountOf(p.sender.session)
+                                    + " background=" + (p == backgroundPort));
                             if (p == backgroundPort) backgroundPort = null;
                             contentPorts.values().remove(p);
                         }
@@ -670,7 +744,11 @@ public final class GeckoEngine {
                 if (top && sender != null && port != null) {
                     contentPorts.put(sender, port);
                 }
-                DiagLog.log("[gecko]", "content-hello acct=" + accountId + " top=" + top
+                DiagLog.log("[chain]", "content-hello acct=" + accountId + " top=" + top
+                        + " hookInstalled=" + msg.optBoolean("hookInstalled")
+                        + " autoapproveModule=" + msg.optBoolean("autoapproveModule")
+                        + " readyState=" + msg.optString("readyState")
+                        + " registered=" + (top && sender != null && port != null)
                         + " url=" + DiagLog.safeUrl(msg.optString("url")));
                 break;
             }
@@ -679,7 +757,8 @@ public final class GeckoEngine {
                 String text = kind + " " + DiagLog.sanitize(msg.optString("text"));
                 if (text.length() > 700) text = text.substring(0, 700);
                 String tag = "autoapprove".equals(kind) ? "[autoapprove]"
-                        : "briefing".equals(kind) ? "[briefing]" : "[gecko-js]";
+                        : "briefing".equals(kind) ? "[briefing]"
+                        : "chain".equals(kind) ? "[chain]" : "[gecko-js]";
                 DiagLog.log(tag, "acct=" + accountId + " " + text);
                 break;
             }
@@ -736,6 +815,12 @@ public final class GeckoEngine {
                 if (cb != null) mainHandler.post(() -> cb.accept(msg));
                 break;
             }
+            case "autoapprove-ack":
+                DiagLog.log("[autoapprove]", "ack acct=" + accountId
+                        + " action=" + msg.optString("action")
+                        + " level=L" + msg.optInt("level", -1)
+                        + " running=" + msg.optBoolean("running"));
+                break;
             case "proxy-ack":
                 DiagLog.log("[gecko]", "proxy ack enabled=" + msg.optBoolean("enabled")
                         + " port=" + msg.optInt("port"));
@@ -1156,7 +1241,41 @@ public final class GeckoEngine {
 
     public void setActive(long accountId, boolean active) {
         GeckoSession s = sessions.get(accountId);
-        if (s != null) s.setActive(active);
+        if (s != null) {
+            s.setActive(active);
+            DiagLog.log("[session]", "acct=" + accountId + " active=" + active
+                    + " current=" + (accountId == currentAccountId)
+                    + " sessions=" + sessions.size() + "/" + maxAliveSessions);
+        }
+    }
+
+    /** 动态提高常驻上限（L3 保活时 MainActivity 调用），只升不降防误驱逐。 */
+    public void ensureMaxAliveSessions(int minCapacity) {
+        if (minCapacity > maxAliveSessions) {
+            maxAliveSessions = minCapacity;
+            sessions.setMaxAlive(minCapacity);
+            DiagLog.log("[switch]", "capacity raised to " + maxAliveSessions);
+        }
+    }
+
+    public int maxAliveSessions() {
+        return maxAliveSessions;
+    }
+
+    public int sessionCount() {
+        return sessions.size();
+    }
+
+    /** L3 全后台保活：全部存活 session 保持 active，定时器/扫描不被节流。 */
+    public void keepAliveAllSessions(String reason) {
+        int n = 0;
+        for (Map.Entry<Long, GeckoSession> en : sessions.snapshot().entrySet()) {
+            en.getValue().setActive(true);
+            n++;
+        }
+        DiagLog.log("[session]", "keepAliveAll reason=" + reason + " sessions=" + n
+                + "/" + maxAliveSessions + " current=" + currentAccountId
+                + " level=L" + autoApproveLevel);
     }
 
     public GeckoView view() {
