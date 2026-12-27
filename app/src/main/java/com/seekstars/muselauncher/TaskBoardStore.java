@@ -22,6 +22,10 @@ public final class TaskBoardStore {
 
     public static final int MAX_TASKS = 50;
     private static final long HOME_TO_CHAT_MIGRATION_WINDOW_MS = 15_000L;
+    // gecko11: 完成只保留 10 分钟；运行/待审核靠探针 30s 心跳续命，
+    // 6 分钟无任何事件视为探针/页面已死，过期清除，空闲账号不残留。
+    public static final long COMPLETED_TTL_MS = 10 * 60_000L;
+    public static final long ACTIVE_STALE_MS = 6 * 60_000L;
 
     public enum State {
         RUNNING(0),
@@ -121,12 +125,18 @@ public final class TaskBoardStore {
         public final String url;
         public final String title;
         public final String summary;
+        public final String source;
 
         public ParsedTaskEvent(String type, String url, String title, String summary) {
+            this(type, url, title, summary, "");
+        }
+
+        public ParsedTaskEvent(String type, String url, String title, String summary, String source) {
             this.type = type;
             this.url = url;
             this.title = title;
             this.summary = summary;
+            this.source = source == null ? "" : source;
         }
     }
 
@@ -209,7 +219,8 @@ public final class TaskBoardStore {
                     type,
                     optStringStrict(obj, "url"),
                     optStringStrict(obj, "title"),
-                    optStringStrict(obj, "summary"));
+                    optStringStrict(obj, "summary"),
+                    optStringStrict(obj, "source"));
         } catch (Exception ignored) {
             return null;
         }
@@ -228,7 +239,18 @@ public final class TaskBoardStore {
             String title,
             String summary,
             long nowMs) {
-        if (accountId <= 0 || eventType == null || eventType.trim().isEmpty()) return false;
+        return reportEventDetailed(accountId, eventType, chatUrl, title, summary, nowMs) == null;
+    }
+
+    /** @return null=已入库；非空=丢弃原因（供 [taskboard] 过滤日志）。 */
+    public String reportEventDetailed(
+            long accountId,
+            String eventType,
+            String chatUrl,
+            String title,
+            String summary,
+            long nowMs) {
+        if (accountId <= 0 || eventType == null || eventType.trim().isEmpty()) return "bad-account-or-type";
         String type = eventType.trim().toLowerCase(Locale.ROOT);
         String cleanUrl = normalizeChatUrl(chatUrl);
         boolean hasMuseUrl = MuseUrlHelper.isMusePage(cleanUrl);
@@ -236,9 +258,10 @@ public final class TaskBoardStore {
         String cleanSummary = truncateText(summary, 80);
 
         synchronized (gate) {
+            pruneExpiredLocked(nowMs);
             switch (type) {
                 case "started": {
-                    if (!hasMuseUrl) return false;
+                    if (!hasMuseUrl) return "started-not-muse-url";
                     String key = buildKey(accountId, cleanUrl);
                     TaskBrief migrated = tryFindRecentHomeTask(accountId, cleanUrl, nowMs);
                     if (migrated != null && !migrated.key.equals(key)) {
@@ -254,7 +277,7 @@ public final class TaskBoardStore {
                                 nowMs,
                                 0L,
                                 false));
-                        return true;
+                        return null;
                     }
 
                     TaskBrief existing = tasks.get(key);
@@ -276,15 +299,15 @@ public final class TaskBoardStore {
                             0L,
                             false));
                     trimIfNeeded();
-                    return true;
+                    return null;
                 }
 
                 case "progress": {
-                    if (!hasMuseUrl) return false;
+                    if (!hasMuseUrl) return "progress-not-muse-url";
                     String key = buildKey(accountId, cleanUrl);
                     TaskBrief target = findActiveTask(accountId, key);
                     if (target == null) target = tryFindRecentHomeTask(accountId, cleanUrl, nowMs);
-                    if (target == null) return false;
+                    if (target == null) return "progress-no-active";
                     if (!target.key.equals(key)) tasks.remove(target.key);
                     tasks.put(key, target.copyWith(
                             key,
@@ -296,7 +319,7 @@ public final class TaskBoardStore {
                             nowMs,
                             target.completedAtMs,
                             false));
-                    return true;
+                    return null;
                 }
 
                 case "review": {
@@ -306,7 +329,7 @@ public final class TaskBoardStore {
                     if (target == null) target = findLatestActiveTask(accountId);
 
                     if (target == null) {
-                        if (!hasMuseUrl) return false;
+                        if (!hasMuseUrl) return "review-not-muse-url";
                         tasks.put(key, new TaskBrief(
                                 key,
                                 accountId,
@@ -319,7 +342,7 @@ public final class TaskBoardStore {
                                 0L,
                                 false));
                         trimIfNeeded();
-                        return true;
+                        return null;
                     }
 
                     boolean migrateKey = !key.isEmpty()
@@ -338,7 +361,7 @@ public final class TaskBoardStore {
                             nowMs,
                             target.completedAtMs,
                             false));
-                    return true;
+                    return null;
                 }
 
                 case "completed": {
@@ -346,7 +369,7 @@ public final class TaskBoardStore {
                     TaskBrief target = !key.isEmpty() ? findActiveTask(accountId, key) : null;
                     if (target == null && hasMuseUrl) target = tryFindRecentHomeTask(accountId, cleanUrl, nowMs);
                     if (target == null) target = findLatestActiveTask(accountId);
-                    if (target == null) return false;
+                    if (target == null) return "completed-no-active";
 
                     boolean migrateKey = !key.isEmpty()
                             && !target.key.equals(key)
@@ -365,11 +388,11 @@ public final class TaskBoardStore {
                             nowMs,
                             false));
                     trimIfNeeded();
-                    return true;
+                    return null;
                 }
 
                 default:
-                    return false;
+                    return "unknown-type";
             }
         }
     }
@@ -427,7 +450,12 @@ public final class TaskBoardStore {
     }
 
     public boolean hasRunningTask(long accountId) {
+        return hasRunningTask(accountId, System.currentTimeMillis());
+    }
+
+    public boolean hasRunningTask(long accountId, long nowMs) {
         synchronized (gate) {
+            pruneExpiredLocked(nowMs);
             for (TaskBrief t : tasks.values()) {
                 if (t.accountId == accountId && !t.evicted && t.state != State.COMPLETED) {
                     return true;
@@ -438,7 +466,12 @@ public final class TaskBoardStore {
     }
 
     public boolean hasAnyRunningTask() {
+        return hasAnyRunningTask(System.currentTimeMillis());
+    }
+
+    public boolean hasAnyRunningTask(long nowMs) {
         synchronized (gate) {
+            pruneExpiredLocked(nowMs);
             for (TaskBrief t : tasks.values()) {
                 if (!t.evicted && t.state != State.COMPLETED) {
                     return true;
@@ -448,8 +481,36 @@ public final class TaskBoardStore {
         }
     }
 
-    public Snapshot snapshot() {
+    /** 清除过期完成/失联活跃任务，返回清除数。 */
+    public int pruneExpired(long nowMs) {
         synchronized (gate) {
+            return pruneExpiredLocked(nowMs);
+        }
+    }
+
+    private int pruneExpiredLocked(long nowMs) {
+        int removed = 0;
+        Iterator<Map.Entry<String, TaskBrief>> it = tasks.entrySet().iterator();
+        while (it.hasNext()) {
+            TaskBrief t = it.next().getValue();
+            boolean expired = t.state == State.COMPLETED
+                    ? nowMs - t.completedAtMs > COMPLETED_TTL_MS
+                    : nowMs - t.updatedAtMs > ACTIVE_STALE_MS;
+            if (expired) {
+                it.remove();
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    public Snapshot snapshot() {
+        return snapshot(System.currentTimeMillis());
+    }
+
+    public Snapshot snapshot(long nowMs) {
+        synchronized (gate) {
+            pruneExpiredLocked(nowMs);
             List<TaskBrief> ordered = new ArrayList<>(tasks.values());
             ordered.sort(Comparator
                     .comparingInt((TaskBrief t) -> sortRank(t.state))
