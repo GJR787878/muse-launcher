@@ -665,6 +665,7 @@ public final class GeckoEngine {
                 msg.put("mode", mode);
                 msg.put("cachedActionId", cachedActionId);
                 msg.put("accountId", accountId);
+            msg.put("lang", java.util.Locale.getDefault().getLanguage());
                 msg.put("force", force);
                 msg.put("source", "native-eval-intercept");
                 port.postMessage(msg);
@@ -945,6 +946,27 @@ public final class GeckoEngine {
      *  cookie 状态回滚 class，表现为左栏已切日间、主区仍深色。
      *  现在按账号 store 经扩展 cookies API 写 cookie（保留已有字段），
      *  写完再 DOM 同步；DOM 脚本同时兜底 document.cookie。 */
+    /** gecko24 官方机制：GeckoRuntimeSettings.setPreferredColorScheme
+     *  （COLOR_SCHEME_LIGHT/DARK）覆盖 web content 的
+     *  prefers-color-scheme，页面感知应用主题；写后读回日志验证。 */
+    public void applyPreferredColorScheme(boolean dark) {
+        try {
+            GeckoRuntime rt = runtime(activity);
+            int scheme = dark ? GeckoRuntimeSettings.COLOR_SCHEME_DARK
+                    : GeckoRuntimeSettings.COLOR_SCHEME_LIGHT;
+            rt.getSettings().setPreferredColorScheme(scheme);
+            DiagLog.log("[theme]", "preferred-color-scheme dark=" + dark
+                    + " set=" + scheme + " readback=" + rt.getSettings().getPreferredColorScheme()
+                    + " ok=" + (rt.getSettings().getPreferredColorScheme() == scheme));
+        } catch (Exception e) {
+            DiagLog.log("[theme]", "preferred-color-scheme FAILED " + e.getClass().getSimpleName());
+        }
+    }
+
+    public java.util.List<Long> sessionAccountIds() {
+        return new java.util.ArrayList<>(sessionAccount.values());
+    }
+
     public void setThemeCookie(long accountId, boolean dark) {
         cookiesHeader(accountId, "https://muse.ai/", header -> {
             try {
@@ -975,7 +997,9 @@ public final class GeckoEngine {
                 DiagLog.log("[theme]", "cookie-api acct=" + accountId
                         + " FAILED " + e.getClass().getSimpleName());
             }
-            eval(accountId, ThemeCookieHelper.buildDomThemeSyncScript(dark), null);
+            eval(accountId, ThemeCookieHelper.buildDomThemeSyncScript(dark), value ->
+                    DiagLog.log("[theme]", "verify acct=" + accountId + " dark=" + dark
+                            + " page=" + DiagLog.sanitize(String.valueOf(value))));
         });
     }
 
