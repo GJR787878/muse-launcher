@@ -58,6 +58,9 @@ public final class ThemeCookieHelper {
         return "(function(mode){try{"
                 + "var r=document.documentElement;"
                 + "if(r){r.classList.remove('light','dark');r.classList.add(mode);r.style.colorScheme=mode;}"
+                + "try{var lk=['theme','color-theme','colorTheme','mode','ui-theme'];"
+                + "for(var i=0;i<lk.length;i++){var lv=localStorage.getItem(lk[i]);"
+                + "if(lv!==null){try{var lo=JSON.parse(lv);if(lo&&typeof lo==='object'){lo.mode=mode;localStorage.setItem(lk[i],JSON.stringify(lo));}else localStorage.setItem(lk[i],mode);}catch(e2){localStorage.setItem(lk[i],mode);}}}}catch(e){}"
                 + "var host=(location.hostname||'').toLowerCase();"
                 + "if(host==='muse.ai'||host.endsWith('.muse.ai')){"
                 + "var obj={};"
@@ -75,7 +78,11 @@ public final class ThemeCookieHelper {
                 + "document.cookie='theme='+encodeURIComponent(JSON.stringify(obj))"
                 + "+'; Domain=.muse.ai; Path=/; Max-Age=31536000; SameSite=Lax; Secure';"
                 + "}"
-                + "}catch(e){}})('" + mode + "');";
+                + "var mm='none';try{mm=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}catch(e){}"
+                + "var cm='none';var cp=(document.cookie||'').split(';');"
+                + "for(var j=0;j<cp.length;j++){var q=cp[j].trim();if(q.indexOf('theme=')===0){try{var co=JSON.parse(decodeURIComponent(q.substring(6)));cm=co.mode||'none';}catch(e){}}}"
+                + "return JSON.stringify({cls:r?(r.classList.contains('dark')?'dark':r.classList.contains('light')?'light':'none'):'none',prefers:mm,cookieMode:cm});"
+                + "}catch(e){return 'error';}})('" + mode + "');";
     }
 
     static JSONObject parseExistingThemeJson(String existingCookies) {
