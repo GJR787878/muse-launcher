@@ -445,7 +445,7 @@
   // 不写 diag 日志；不挂 session、不改 current/focus。
   var captureTabNextTryAt = 0;
   var captureTabLastError = "";
-  function domPreviewDataUrl(captureError) {
+  function domPreviewDataUrl(captureError, lang) {
     var W = 480, H = 288;
     var canvas = document.createElement("canvas");
     canvas.width = W; canvas.height = H;
@@ -476,7 +476,7 @@
     ctx.fill();
     ctx.fillStyle = colors.badgeText;
     ctx.font = "bold 13px sans-serif";
-    ctx.fillText("DOM 预览 · 非截图", 38, 41);
+    ctx.fillText(lang && lang.indexOf("zh") === 0 ? "DOM 预览 · 非截图" : "DOM preview · Not a screenshot", 38, 41);
     ctx.fillStyle = colors.muted;
     ctx.font = "12px sans-serif";
     var time = new Date().toLocaleTimeString([], { hour12: false });
@@ -657,7 +657,7 @@
             captureTabNextTryAt = Date.now() + 10000;
           }
           try {
-            var domUrl = domPreviewDataUrl(err);
+            var domUrl = domPreviewDataUrl(err, msg.lang);
             diag("realtime", "[realtime] dom-preview ok id=" + capId +
               " bytes~" + Math.round(domUrl.length * 3 / 4) +
               " costMs=" + (Date.now() - capStarted) +
