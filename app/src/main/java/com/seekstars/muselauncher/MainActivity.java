@@ -2389,7 +2389,7 @@ public class MainActivity extends AppCompatActivity {
                 + " accounts=" + store.all().size());
         if (enabled) applyKeepAllAlive(reason);
         else if (geckoEngine != null) geckoEngine.setKeepAllAlive(false, store.all().size());
-        toast(enabled ? "保活已开启：所有窗口不休眠" : "保活已关闭");
+        toast(getString(enabled ? R.string.toast_keepalive_on : R.string.toast_keepalive_off));
     }
 
     /** 保活开启：容量放开到账号数、全部 session active、取消回收、恢复定时器。 */
@@ -2983,6 +2983,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void syncThemeToAllWebViews() {
+        if (USE_GECKO && geckoEngine != null) {
+            // gecko24 根因修复：此前只遍历 WebView 表，Gecko 模式下该表
+            // 为空，主题切换从未同步到任何 Gecko session（左栏已日间、
+            // 主区仍夜间）。官方机制 setPreferredColorScheme 让页面
+            // prefers-color-scheme 跟随应用主题，再逐 session 写
+            // theme cookie+DOM 并读回验证。
+            geckoEngine.applyPreferredColorScheme(darkTheme);
+            java.util.List<Long> ids = geckoEngine.sessionAccountIds();
+            DiagLog.log("[theme]", "sync-gecko dark=" + darkTheme + " sessions=" + ids.size());
+            for (Long id : ids) syncThemeCookie(id);
+            return;
+        }
         Configuration cfg = nightModeConfiguration();
         int chatBg = ContextCompat.getColor(themedContext(), R.color.chat_bg);
         String js = ThemeCookieHelper.buildDomThemeSyncScript(darkTheme);
@@ -3341,6 +3353,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }, resolveWebViewCapacity());
         geckoEngine.ensureStarted();
+        geckoEngine.applyPreferredColorScheme(darkTheme);
         geckoEngine.setAutoApproveLevel(autoApproveLevel);
         if (autoApproveLevel >= AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             geckoEngine.ensureMaxAliveSessions(6);
@@ -7735,9 +7748,9 @@ public class MainActivity extends AppCompatActivity {
     private void stylePreviewBadge(TextView badge, String source) {
         if (badge == null) return;
         String text = null;
-        if ("dom-fallback".equals(source)) text = "DOM 预览 · 非截图";
-        else if ("static".equals(source)) text = "静态帧 · 抓帧失败";
-        else if ("truewindow".equals(source)) text = "真窗口 · 实时";
+        if ("dom-fallback".equals(source)) text = getString(R.string.preview_badge_dom);
+        else if ("static".equals(source)) text = getString(R.string.preview_badge_static);
+        else if ("truewindow".equals(source)) text = getString(R.string.preview_badge_truewindow);
         if (text == null) {
             badge.setVisibility(View.GONE);
             return;
@@ -7902,13 +7915,26 @@ public class MainActivity extends AppCompatActivity {
         int frameH = dp(previewHeightDp());
         ViewGroup parent = (ViewGroup) gv.getParent();
         if (parent != null) parent.removeView(gv);
-        gv.setLayoutParams(new FrameLayout.LayoutParams(
-                Math.round(frameW * TRUE_WINDOW_SCALE),
-                Math.round(frameH * TRUE_WINDOW_SCALE)));
+        // gecko24 等比：按主区宽高比布局真窗口 viewport（页面布局与
+        // 主区一致），scaleX=scaleY 等比缩放，垂直居中裁切进小窗，
+        // 不再按小窗 0.6 宽高比挤压页面导致比例不对。
+        int mainW = webContainer != null ? webContainer.getWidth() : 0;
+        int mainH = webContainer != null ? webContainer.getHeight() : 0;
+        float mainAspect = (mainW > 0 && mainH > 0)
+                ? (float) mainH / mainW : 0.62f;
+        int layoutW = Math.round(frameW * TRUE_WINDOW_SCALE);
+        int layoutH = Math.round(layoutW * mainAspect);
+        gv.setLayoutParams(new FrameLayout.LayoutParams(layoutW, layoutH));
         gv.setPivotX(0f);
         gv.setPivotY(0f);
         gv.setScaleX(1f / TRUE_WINDOW_SCALE);
         gv.setScaleY(1f / TRUE_WINDOW_SCALE);
+        float scaledH = layoutH / TRUE_WINDOW_SCALE;
+        gv.setTranslationX(0f);
+        gv.setTranslationY((frameH - scaledH) / 2f);
+        DiagLog.log("[truewindow]", "aspect acct=" + a.id + " frame=" + frameW + "x" + frameH
+                + " layout=" + layoutW + "x" + layoutH + " mainAspect=" + mainAspect
+                + " scale=" + (1f / TRUE_WINDOW_SCALE));
         frame.addView(gv);
         // 触摸盾：拦截全部触摸转发卡片点击/长按，真窗口不进页面输入
         View shield = new View(this);
